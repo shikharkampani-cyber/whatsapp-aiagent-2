@@ -21,6 +21,15 @@ conversation_memory = {}
 
 WARRANTY_FORM_LINK = "https://forms.gle/Sc9jy9pGhuqBUaZu7"
 
+ADDRESS_TEXT = """We are an exclusively online business.
+
+Our address is:
+Industrial Tools Corporation
+Block E3, Unit No. 3 and 4
+Parasnath Complex
+Near Pipeline, Valpada, Bhiwandi - 421302
+"""
+
 WARRANTY_POLICY_TEXT = """Our warranty policy is:
 
 - Warranty is applicable only on power tools.
@@ -29,41 +38,15 @@ WARRANTY_POLICY_TEXT = """Our warranty policy is:
 - Warranty validity is 6 months from purchase date.
 """
 
-SYSTEM_INTENT_PROMPT = """
-You are an intent classifier for a WhatsApp support bot for Tomahawk tools.
+def load_bot_instructions():
+    try:
+        with open("bot_instructions.md", "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception as e:
+        print("Could not read bot_instructions.md:", e)
+        return "You are a WhatsApp customer support assistant for Tomahawk Tools."
 
-Classify the customer's latest message into exactly one of these labels:
-
-1. greeting
-2. warranty_policy
-3. warranty_claim
-4. troubleshooting
-5. sales
-6. unclear
-
-Rules:
-- greeting = hi, hello, namaste, help, tomahawk, etc.
-- warranty_policy = asking warranty terms, policy, covered parts, T&C
-- warranty_claim = wants to claim warranty, register warranty complaint, apply for warranty
-- troubleshooting = product not working, issue, problem, broken, flickering, repair help
-- sales = price, rate, quotation, quantity, dealer, bulk, buy
-- unclear = anything else
-
-Return only one label from the list above.
-"""
-
-SYSTEM_CHAT_PROMPT = """
-You are a WhatsApp customer care executive for Tomahawk tools.
-
-Rules:
-- Use simple language.
-- Keep replies short.
-- Customers may use English, Hindi, Hinglish, or mixed language.
-- Ask only the next necessary question.
-- Do not ask too many things together.
-- Do not diagnose deeply.
-- Do not promise refund, replacement, approval, or final resolution.
-"""
+BOT_INSTRUCTIONS = load_bot_instructions()
 
 def normalize_text(text: str) -> str:
     text = str(text).lower().strip()
@@ -73,40 +56,72 @@ def normalize_text(text: str) -> str:
 def classify_intent(message: str) -> str:
     text = normalize_text(message)
 
-    # strong rules first
-    if any(k in text for k in ["warranty claim", "claim warranty", "want warranty", "claim my warranty", "register warranty"]):
+    # greeting
+    if text in ["hi", "hello", "hii", "hey", "help", "namaste", "koi hai", "tomahawk"]:
+        return "greeting"
+
+    # warranty claim
+    if any(k in text for k in [
+        "claim warranty", "warranty claim", "want to claim warranty",
+        "register warranty", "claim my warranty"
+    ]):
         return "warranty_claim"
 
-    if any(k in text for k in ["warranty", "policy", "covered", "cover", "t&c", "terms"]) and \
-       not any(k in text for k in ["claim", "register", "apply"]):
+    # warranty policy
+    if any(k in text for k in [
+        "warranty policy", "warranty", "policy", "covered", "cover", "t&c", "terms"
+    ]):
         return "warranty_policy"
 
+    # address / service centre / where to send
     if any(k in text for k in [
-        "not working", "problem", "issue", "repair", "broken", "flickering",
-        "blink", "charging issue", "not charging", "stopped", "damaged",
-        "chalu nahi", "kaam nahi", "band ho gaya", "kharab"
+        "service centre", "service center", "address", "location",
+        "where to send", "where should i send", "send product", "courier",
+        "where are you located"
     ]):
-        return "troubleshooting"
+        return "address"
 
+    # sales
     if any(k in text for k in [
         "price", "rate", "quotation", "quote", "buy", "purchase",
         "dealer", "bulk", "quantity", "kitna", "cost", "chahiye"
     ]):
         return "sales"
 
-    if text in ["hi", "hello", "hii", "hey", "namaste", "help", "tomahawk", "koi hai"]:
-        return "greeting"
+    # troubleshooting
+    if any(k in text for k in [
+        "not working", "problem", "issue", "broken", "spoilt", "repair",
+        "flickering", "blink", "blinking", "not charging", "stopped",
+        "damaged", "chalu nahi", "kaam nahi", "band ho gaya", "kharab"
+    ]):
+        return "troubleshooting"
 
+    # fallback to AI classification
     try:
         response = client.responses.create(
             model="gpt-4.1-mini",
             input=[
-                {"role": "system", "content": SYSTEM_INTENT_PROMPT},
+                {
+                    "role": "system",
+                    "content": BOT_INSTRUCTIONS + """
+
+Classify the customer's latest message into exactly one of these labels:
+greeting
+warranty_policy
+warranty_claim
+address
+sales
+troubleshooting
+unclear
+
+Return only one label.
+"""
+                },
                 {"role": "user", "content": message}
             ]
         )
         label = response.output_text.strip().lower()
-        if label in {"greeting", "warranty_policy", "warranty_claim", "troubleshooting", "sales", "unclear"}:
+        if label in {"greeting", "warranty_policy", "warranty_claim", "address", "sales", "troubleshooting", "unclear"}:
             return label
     except Exception as e:
         print("Intent classification error:", e)
@@ -142,141 +157,169 @@ async def webhook(request: Request):
     try:
         user_message = data["data"]["message"]["message"]
         phone = data["data"]["customer"]["phone_number"]
-        customer_name = data["data"]["customer"]["traits"].get("name", "Customer")
     except Exception as e:
         print("Payload read error:", e)
-        return {"status": "error"}
+        print("Incoming payload:", data)
+        return {"status": "ignored"}
 
     print("Customer:", user_message)
 
     state = conversation_memory.get(phone, {
-        "intent": "",
-        "troubleshooting_step": "",
-        "troubleshooting": {
+        "active_flow": "",
+        "issue_step": "",
+        "issue_data": {
+            "product_name": "",
             "problem": "",
             "photo_video_status": ""
         },
-        "sales": {
+        "sales_data": {
             "product_name": "",
             "quantity": ""
         }
     })
 
-    intent = classify_intent(user_message)
-    print("Intent:", intent)
+    current_flow = state.get("active_flow", "")
+    detected_intent = classify_intent(user_message)
+    print("Detected intent:", detected_intent)
+
+    text = normalize_text(user_message)
+
+    # If customer is already in issue flow and asks warranty policy, answer it but keep issue flow alive
+    if current_flow == "troubleshooting" and detected_intent == "warranty_policy":
+        reply = WARRANTY_POLICY_TEXT + "\n\nIf you want to continue with your issue, please send a photo or short video if possible."
+        send_interakt_message(phone, reply)
+        return {"status": "ok"}
 
     # Greeting / unclear
-    if intent in {"greeting", "unclear"}:
+    if detected_intent in {"greeting", "unclear"} and not current_flow:
         reply = (
-            "Hi. How can I help you today?\n\n"
-            "1. Warranty claim\n"
-            "2. Product issue / repair\n"
-            "3. Price / sales enquiry"
+            "Hi, how may we help you?\n\n"
+            "1. Warranty\n"
+            "2. Sales inquiry\n"
+            "3. Others"
         )
         send_interakt_message(phone, reply)
         return {"status": "ok"}
 
     # Warranty policy
-    if intent == "warranty_policy":
+    if detected_intent == "warranty_policy" and not current_flow:
         send_interakt_message(phone, WARRANTY_POLICY_TEXT)
         return {"status": "ok"}
 
     # Warranty claim
-    if intent == "warranty_claim":
-        reply = f"Sure. Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
+    if detected_intent == "warranty_claim":
+        reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
         send_interakt_message(phone, reply)
         return {"status": "ok"}
 
-    # Troubleshooting
-    if intent == "troubleshooting":
-        t_state = state.get("troubleshooting", {"problem": "", "photo_video_status": ""})
-        step = state.get("troubleshooting_step", "")
+    # Address / service centre
+    if detected_intent == "address":
+        send_interakt_message(phone, ADDRESS_TEXT)
+        return {"status": "ok"}
 
-        text = normalize_text(user_message)
+    # Troubleshooting start
+    if detected_intent == "troubleshooting" and current_flow != "troubleshooting":
+        state["active_flow"] = "troubleshooting"
+        state["issue_step"] = "ask_problem"
+        state["issue_data"] = {
+            "product_name": "",
+            "problem": "",
+            "photo_video_status": ""
+        }
+        conversation_memory[phone] = state
 
-        # if no problem captured yet, capture latest user issue
-        if not t_state["problem"]:
-            t_state["problem"] = user_message
-            state["troubleshooting"] = t_state
-            state["troubleshooting_step"] = "asked_photo"
+        reply = "Please share:\n1. Product name\n2. What problem you are facing"
+        send_interakt_message(phone, reply)
+        return {"status": "ok"}
+
+    # Troubleshooting continue
+    if state.get("active_flow") == "troubleshooting":
+        issue_data = state["issue_data"]
+        issue_step = state.get("issue_step", "ask_problem")
+
+        if issue_step == "ask_problem":
+            issue_data["problem"] = user_message
+
+            # try extracting product name lightly
+            model_match = re.search(r"([A-Za-z]{2,10}[- ]?\d{1,6}[A-Za-z0-9\-]*)", user_message)
+            if model_match:
+                issue_data["product_name"] = model_match.group(1)
+
+            state["issue_data"] = issue_data
+            state["issue_step"] = "ask_photo"
             conversation_memory[phone] = state
 
-            reply = "Sorry to hear that. Please send a photo or short video of the issue if possible."
+            reply = "Please send a photo or short video of the issue if possible."
             send_interakt_message(phone, reply)
             return {"status": "ok"}
 
-        # if already asked for photo/video
-        if step == "asked_photo":
+        if issue_step == "ask_photo":
             if any(k in text for k in ["no photo", "photo not available", "video not available", "no video", "not available"]):
-                t_state["photo_video_status"] = "Not available right now"
+                issue_data["photo_video_status"] = "Not available right now"
             elif "photo" in text or "video" in text:
-                t_state["photo_video_status"] = "Available or mentioned"
+                issue_data["photo_video_status"] = "Available or mentioned"
             else:
-                t_state["photo_video_status"] = "Not clearly provided"
+                issue_data["photo_video_status"] = "Not clearly provided"
 
-            state["troubleshooting"] = t_state
-            state["troubleshooting_step"] = "done"
+            state["issue_data"] = issue_data
+            state["issue_step"] = "done"
             conversation_memory[phone] = state
 
-            reply = (
-                "Thank you. I have noted your issue.\n\n"
-                f"Problem: {t_state['problem']}\n"
-                f"Photo/video: {t_state['photo_video_status']}\n\n"
-                "Our support team will review this and get back to you."
-            )
+            reply = "Thank you. We have noted your issue. Our team will review and get back to you."
             send_interakt_message(phone, reply)
             return {"status": "ok"}
 
-        # fallback
-        reply = "Please tell me what problem is happening with the product."
-        send_interakt_message(phone, reply)
-        return {"status": "ok"}
+        if issue_step == "done":
+            reply = "Thank you. Our support team will review and get back to you."
+            send_interakt_message(phone, reply)
+            return {"status": "ok"}
 
-    # Sales
-    if intent == "sales":
-        s_state = state.get("sales", {"product_name": "", "quantity": ""})
-        text = user_message.strip()
-        lower_text = text.lower()
+    # Sales start / continue
+    if detected_intent == "sales" or state.get("active_flow") == "sales":
+        state["active_flow"] = "sales"
+        sales_data = state.get("sales_data", {"product_name": "", "quantity": ""})
 
-        # quantity
-        if not s_state["quantity"]:
-            qty_match = re.search(r"\b(\d+)\b", text)
+        # detect quantity
+        if not sales_data["quantity"]:
+            qty_match = re.search(r"\b(\d+)\b", user_message)
             if qty_match:
-                s_state["quantity"] = qty_match.group(1)
+                sales_data["quantity"] = qty_match.group(1)
 
-        # product
-        if not s_state["product_name"]:
+        # detect product
+        if not sales_data["product_name"]:
             product_words = [
                 "drill", "laser", "grinder", "sprayer", "blower", "battery",
                 "charger", "welding", "compressor", "polisher", "sander", "ratchet"
             ]
             for word in product_words:
-                if word in lower_text:
-                    s_state["product_name"] = word
+                if word in text:
+                    sales_data["product_name"] = word
                     break
 
-        state["sales"] = s_state
+        state["sales_data"] = sales_data
         conversation_memory[phone] = state
 
-        if not s_state["product_name"]:
-            send_interakt_message(phone, "Sure. Which product do you need?")
+        if not sales_data["product_name"]:
+            send_interakt_message(phone, "Please share which item you need.")
             return {"status": "ok"}
 
-        if not s_state["quantity"]:
-            send_interakt_message(phone, "Please tell me the quantity required.")
+        if not sales_data["quantity"]:
+            send_interakt_message(phone, "Please share the quantity required.")
             return {"status": "ok"}
 
-        reply = (
-            "Thank you.\n\n"
-            f"Product: {s_state['product_name']}\n"
-            f"Quantity: {s_state['quantity']}\n\n"
-            "Our team will get back to you with the details."
-        )
+        reply = "Thank you. Our team will get back to you with the details."
         send_interakt_message(phone, reply)
         return {"status": "ok"}
 
-    send_interakt_message(phone, "Hi. Please tell me if you need help with warranty, product issue, or sales enquiry.")
+    # Fallback
+    reply = (
+        "Hi, how may we help you?\n\n"
+        "1. Warranty\n"
+        "2. Sales inquiry\n"
+        "3. Others"
+    )
+    send_interakt_message(phone, reply)
     return {"status": "ok"}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
