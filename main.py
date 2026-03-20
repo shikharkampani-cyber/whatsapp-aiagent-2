@@ -7,6 +7,9 @@ import uvicorn
 from dotenv import load_dotenv
 from openai import OpenAI
 
+recent_outbound_messages = {}
+OUTBOUND_ECHO_TTL_SECONDS = 120
+
 load_dotenv()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
@@ -118,6 +121,7 @@ def send_interakt_message(phone: str, message: str):
         },
         timeout=30
     )
+    remember_outbound_message(phone, message)
     print("Interakt response:", response.status_code, response.text)
 
 
@@ -350,42 +354,27 @@ Return only one label.
     return "unclear"
 
 
-def should_ignore_event(payload: dict) -> bool:
-    event_type = str(payload.get("event", "")).lower()
+def should_ignore_event(payload: dict, phone: str, user_message: str) -> bool:
+    payload_type = str(payload.get("type", "")).lower()
     message_obj = payload.get("data", {}).get("message", {})
 
-    direction = str(
-        message_obj.get("direction")
-        or payload.get("data", {}).get("direction")
-        or ""
-    ).lower()
+    chat_message_type = str(message_obj.get("chat_message_type", "")).lower()
+    message_status = str(message_obj.get("message_status", "")).lower()
+    message_content_type = str(message_obj.get("message_content_type", "")).lower()
 
-    sender_type = str(
-        message_obj.get("sender_type")
-        or payload.get("data", {}).get("sender_type")
-        or ""
-    ).lower()
-
-    status = str(
-        message_obj.get("status")
-        or payload.get("data", {}).get("status")
-        or ""
-    ).lower()
-
-    if event_type and event_type not in {"message_received", "message", "message_incoming"}:
-        print("Ignoring event_type:", event_type)
+    # Only handle message webhooks
+    if payload_type and payload_type != "message_received":
+        print("Ignoring payload type:", payload_type)
         return True
 
-    if direction and direction not in {"incoming", "inbound"}:
-        print("Ignoring direction:", direction)
+    # Ignore outbound echo of our own sent text
+    if is_recent_outbound_echo(phone, user_message):
+        print("Ignoring recent outbound echo:", user_message)
         return True
 
-    if sender_type and sender_type not in {"customer", "user", "contact"}:
-        print("Ignoring sender_type:", sender_type)
-        return True
-
-    if status and status in {"sent", "delivered", "read", "failed"}:
-        print("Ignoring status event:", status)
+    # Very common sign of self-message echo in your payload
+    if message_status == "sent" and is_recent_outbound_echo(phone, user_message):
+        print("Ignoring sent-status outbound echo")
         return True
 
     return False
@@ -412,7 +401,7 @@ async def webhook(request: Request):
         print("Payload read error:", e)
         return {"status": "ignored"}
 
-    if should_ignore_event(data):
+    if should_ignore_event(data, phone, user_message):
         return {"status": "ignored"}
 
     message_id = get_message_id(data)
@@ -783,3 +772,24 @@ async def webhook(request: Request):
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+
+def remember_outbound_message(phone: str, message: str):
+    recent_outbound_messages[phone] = {
+        "message": normalize_text(message),
+        "ts": now_ts()
+    }
+
+def is_recent_outbound_echo(phone: str, message: str) -> bool:
+    if not message:
+        return False
+
+    entry = recent_outbound_messages.get(phone)
+    if not entry:
+        return False
+
+    if now_ts() - entry["ts"] > OUTBOUND_ECHO_TTL_SECONDS:
+        return False
+
+    return normalize_text(message) == entry["message"]
