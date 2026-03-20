@@ -651,9 +651,8 @@ async def webhook(request: Request):
             state["last_bot_reply_type"] = "warranty_registration"
             conversation_memory[phone] = state
             reply = (
-                "Please register your product using the 12-digit code provided in your package using this link:\n"
+                "Please register your product using using this link:\n"
                 f"{WARRANTY_REGISTRATION_LINK}\n\n"
-                "The 12-digit code is available in the parcel/package."
             )
             send_message_once(phone, reply, "warranty_registration", force=True)
             return {"status": "ok"}
