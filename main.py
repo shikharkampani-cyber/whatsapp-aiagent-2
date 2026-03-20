@@ -8,13 +8,16 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 load_dotenv()
-
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-print("🚀 USING MODEL:", openai_model_name)
+OPENAI_MODEL_NAME = os.getenv("OPENAI_MODEL_NAME")
 INTERAKT_API_KEY = os.getenv("INTERAKT_API_KEY")
 
 print("OpenAI key loaded:", "Yes" if OPENAI_API_KEY else "No")
 print("Interakt key loaded:", "Yes" if INTERAKT_API_KEY else "No")
+print("Raw OPENAI_MODEL_NAME:", OPENAI_MODEL_NAME)
+
+FINAL_MODEL = OPENAI_MODEL_NAME if OPENAI_MODEL_NAME else "gpt-4.1-mini"
+print("Final model being used:", FINAL_MODEL)
 
 client = OpenAI(api_key=OPENAI_API_KEY)
 app = FastAPI()
