@@ -10,6 +10,7 @@ from openai import OpenAI
 load_dotenv()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+print("🚀 USING MODEL:", openai_model_name)
 INTERAKT_API_KEY = os.getenv("INTERAKT_API_KEY")
 
 print("OpenAI key loaded:", "Yes" if OPENAI_API_KEY else "No")
