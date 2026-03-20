@@ -7,9 +7,6 @@ import uvicorn
 from dotenv import load_dotenv
 from openai import OpenAI
 
-recent_outbound_messages = {}
-OUTBOUND_ECHO_TTL_SECONDS = 120
-
 load_dotenv()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
@@ -24,6 +21,7 @@ app = FastAPI()
 conversation_memory = {}
 processed_message_ids = {}
 recent_reply_tracker = {}
+recent_outbound_messages = {}
 
 WARRANTY_FORM_LINK = "https://forms.gle/Sc9jy9pGhuqBUaZu7"
 
@@ -45,10 +43,13 @@ WARRANTY_POLICY_TEXT = """Our warranty policy is:
 """
 
 PRODUCT_KEYWORDS = [
-    "distance meter",
-    "heat gun",
+    "laser level",
     "laser leveller",
     "laser leveler",
+    "distance meter",
+    "heat gun",
+    "drill bits",
+    "bits",
     "sprayer",
     "drill",
     "laser",
@@ -63,13 +64,13 @@ PRODUCT_KEYWORDS = [
     "ratchet",
     "fan",
     "meter",
-    "drill bits",
-    "bits",
+    "moto",
 ]
 
 REPLY_COOLDOWN_SECONDS = 8
 MEDIA_BURST_SECONDS = 12
 DEDUP_TTL_SECONDS = 600
+OUTBOUND_ECHO_TTL_SECONDS = 120
 
 
 def load_bot_instructions():
@@ -104,6 +105,34 @@ def cleanup_old_entries():
     old_replies = [k for k, v in recent_reply_tracker.items() if current - v > DEDUP_TTL_SECONDS]
     for k in old_replies:
         recent_reply_tracker.pop(k, None)
+
+    old_outbound = []
+    for phone, entry in recent_outbound_messages.items():
+        if current - entry.get("ts", 0) > OUTBOUND_ECHO_TTL_SECONDS:
+            old_outbound.append(phone)
+    for phone in old_outbound:
+        recent_outbound_messages.pop(phone, None)
+
+
+def remember_outbound_message(phone: str, message: str):
+    recent_outbound_messages[phone] = {
+        "message": normalize_text(message),
+        "ts": now_ts()
+    }
+
+
+def is_recent_outbound_echo(phone: str, message: str) -> bool:
+    if not message:
+        return False
+
+    entry = recent_outbound_messages.get(phone)
+    if not entry:
+        return False
+
+    if now_ts() - entry["ts"] > OUTBOUND_ECHO_TTL_SECONDS:
+        return False
+
+    return normalize_text(message) == entry["message"]
 
 
 def send_interakt_message(phone: str, message: str):
@@ -147,6 +176,7 @@ def get_default_state():
         "last_bot_reply_type": "",
         "last_user_message_ts": 0,
         "last_media_ts": 0,
+        "menu_shown": False,
         "issue_data": {
             "product_name": "",
             "problem": "",
@@ -164,9 +194,8 @@ def get_default_state():
 
 def get_message_id(payload: dict) -> str:
     message_obj = payload.get("data", {}).get("message", {})
-    possible_keys = [
-        "id", "message_id", "wamid", "whatsapp_message_id", "_id"
-    ]
+    possible_keys = ["id", "message_id", "wamid", "whatsapp_message_id", "_id"]
+
     for key in possible_keys:
         value = message_obj.get(key) or payload.get("data", {}).get(key)
         if value:
@@ -175,7 +204,12 @@ def get_message_id(payload: dict) -> str:
     phone = payload.get("data", {}).get("customer", {}).get("phone_number", "")
     msg = message_obj.get("message", "") or ""
     media_url = message_obj.get("media_url", "") or ""
-    created = message_obj.get("created_at") or payload.get("data", {}).get("created_at") or ""
+    created = (
+        message_obj.get("received_at_utc")
+        or message_obj.get("created_at")
+        or payload.get("timestamp")
+        or ""
+    )
     return f"{phone}|{msg}|{media_url}|{created}"
 
 
@@ -209,11 +243,13 @@ def looks_like_problem(text: str) -> bool:
     norm = normalize_text(text)
     problem_keywords = [
         "not work", "not working", "problem", "issue", "broken", "repair",
-        "noise", "sound", "not charging", "damaged", "stopped", "spoilt",
+        "noise", "sound", "not charging", "damaged", "damage", "stopped", "spoilt",
         "flickering", "blink", "blinking", "kaam nahi", "chalu nahi",
         "kharab", "band ho gaya", "help me", "please help", "use kaise",
         "kaise use", "not start", "not starting", "not run", "not running",
-        "damage", "damaged box", "box broken", "backing damaged", "worst backing"
+        "damaged box", "box broken", "backing damaged", "worst backing",
+        "lost invoice", "invoice lost", "i lost my invoice", "got damage",
+        "switching on", "not switching on"
     ]
     return any(k in norm for k in problem_keywords)
 
@@ -258,6 +294,42 @@ def extract_order_id(text: str) -> str:
     for match in matches:
         if match.lower() not in generic_words:
             return match
+
+    return ""
+
+
+def classify_menu_selection(text: str) -> str:
+    norm = normalize_text(text)
+
+    if norm in {"1", "1.", "one"}:
+        return "warranty_menu"
+
+    if norm in {"2", "2.", "two"}:
+        return "sales"
+
+    if norm in {"3", "3.", "three"}:
+        return "troubleshooting"
+
+    if norm in {"warranty"}:
+        return "warranty_menu"
+
+    if norm in {"sales", "sales inquiry", "sales enquiry"}:
+        return "sales"
+
+    if norm in {"others", "other"}:
+        return "troubleshooting"
+
+    return ""
+
+
+def classify_warranty_subselection(text: str) -> str:
+    norm = normalize_text(text)
+
+    if norm in {"1", "1.", "one", "policy", "warranty policy"}:
+        return "warranty_policy"
+
+    if norm in {"2", "2.", "two", "claim", "warranty claim"}:
+        return "warranty_claim"
 
     return ""
 
@@ -309,10 +381,12 @@ def classify_intent(message: str) -> str:
     if any(k in text for k in [
         "not working", "not work", "problem", "issue", "broken", "spoilt", "repair",
         "flickering", "blink", "blinking", "not charging", "stopped",
-        "damaged", "sound", "noise", "very much sound",
+        "damaged", "damage", "sound", "noise", "very much sound",
         "kaam nahi", "chalu nahi", "band ho gaya", "kharab",
         "help me", "please help", "kaise use", "use kaise",
-        "damaged box", "box broken", "backing damaged", "worst backing"
+        "damaged box", "box broken", "backing damaged", "worst backing",
+        "invoice lost", "lost invoice", "i lost my invoice", "got damage", "damaged product",
+        "switching on", "not switching on"
     ]):
         return "troubleshooting"
 
@@ -360,19 +434,24 @@ def should_ignore_event(payload: dict, phone: str, user_message: str) -> bool:
 
     chat_message_type = str(message_obj.get("chat_message_type", "")).lower()
     message_status = str(message_obj.get("message_status", "")).lower()
-    message_content_type = str(message_obj.get("message_content_type", "")).lower()
 
-    # Only handle message webhooks
+    print("PAYLOAD TYPE:", payload_type)
+    print("MESSAGE STATUS:", message_status)
+    print("CHAT MESSAGE TYPE:", chat_message_type)
+    print("USER MESSAGE:", user_message)
+
     if payload_type and payload_type != "message_received":
         print("Ignoring payload type:", payload_type)
         return True
 
-    # Ignore outbound echo of our own sent text
     if is_recent_outbound_echo(phone, user_message):
         print("Ignoring recent outbound echo:", user_message)
         return True
 
-    # Very common sign of self-message echo in your payload
+    if chat_message_type == "agentmessage":
+        print("Ignoring agent message echo")
+        return True
+
     if message_status == "sent" and is_recent_outbound_echo(phone, user_message):
         print("Ignoring sent-status outbound echo")
         return True
@@ -415,6 +494,10 @@ async def webhook(request: Request):
 
     state["last_user_message_ts"] = current
 
+    menu_selection = classify_menu_selection(user_message)
+    if menu_selection:
+        print("Detected menu selection:", menu_selection)
+
     print("Customer:", user_message)
     print("Current state:", state)
 
@@ -425,16 +508,78 @@ async def webhook(request: Request):
         send_message_once(phone, reply, "waiting_human_followup")
         return {"status": "ok"}
 
+    if state.get("menu_shown"):
+        if menu_selection == "warranty_menu":
+            state["menu_shown"] = False
+            state["active_flow"] = "warranty_menu"
+            state["step"] = "ask_warranty_type"
+            state["last_bot_reply_type"] = "warranty_menu_selected"
+            conversation_memory[phone] = state
+
+            reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim"
+            send_message_once(phone, reply, "warranty_menu_selected", force=True)
+            return {"status": "ok"}
+
+        if menu_selection == "sales":
+            state["menu_shown"] = False
+            state["active_flow"] = "sales"
+            state["step"] = "collect_sales"
+            state["last_bot_reply_type"] = "sales_menu_selected"
+            conversation_memory[phone] = state
+
+            reply = "Please share:\n1. Which item you need\n2. Quantity required"
+            send_message_once(phone, reply, "sales_menu_selected", force=True)
+            return {"status": "ok"}
+
+        if menu_selection == "troubleshooting":
+            state["menu_shown"] = False
+            state["active_flow"] = "troubleshooting"
+            state["step"] = "ask_problem"
+            state["waiting_human"] = False
+            state["last_bot_reply_type"] = "others_menu_selected"
+            conversation_memory[phone] = state
+
+            reply = "Please share:\n1. Product name\n2. What problem you are facing"
+            send_message_once(phone, reply, "others_menu_selected", force=True)
+            return {"status": "ok"}
+
+    if state.get("active_flow") == "warranty_menu" and state.get("step") == "ask_warranty_type":
+        warranty_subselection = classify_warranty_subselection(user_message)
+
+        if warranty_subselection == "warranty_policy":
+            state["menu_shown"] = False
+            state["active_flow"] = ""
+            state["step"] = ""
+            state["last_bot_reply_type"] = "warranty_policy"
+            conversation_memory[phone] = state
+            send_message_once(phone, WARRANTY_POLICY_TEXT, "warranty_policy", force=True)
+            return {"status": "ok"}
+
+        if warranty_subselection == "warranty_claim":
+            reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
+            state["menu_shown"] = False
+            state["waiting_human"] = True
+            state["active_flow"] = ""
+            state["step"] = ""
+            state["last_bot_reply_type"] = "warranty_claim"
+            conversation_memory[phone] = state
+            send_message_once(phone, reply, "warranty_claim", force=True)
+            return {"status": "ok"}
+
+        reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim"
+        state["last_bot_reply_type"] = "warranty_menu_followup"
+        conversation_memory[phone] = state
+        send_message_once(phone, reply, "warranty_menu_followup")
+        return {"status": "ok"}
+
     if is_media_message(data):
         print("Media received")
 
-        # If customer is sending multiple media files quickly, do not reply to every file
         last_media_ts = state.get("last_media_ts", 0)
         state["last_media_ts"] = current
         conversation_memory[phone] = state
 
         if state.get("waiting_human"):
-            # When already waiting for team, do not keep acknowledging each photo/video
             if current - last_media_ts < MEDIA_BURST_SECONDS:
                 print("Media burst while waiting_human: no extra reply")
                 return {"status": "ok"}
@@ -446,7 +591,6 @@ async def webhook(request: Request):
             return {"status": "ok"}
 
         if state.get("active_flow") == "troubleshooting" and state.get("step") == "ask_photo":
-            # First media closes the issue
             state["issue_data"]["photo_video_status"] = "Available or mentioned"
             state["step"] = "done"
             state["waiting_human"] = True
@@ -458,16 +602,15 @@ async def webhook(request: Request):
             return {"status": "ok"}
 
         if state.get("active_flow") == "troubleshooting" and state.get("step") == "done":
-            # Do not reply repeatedly after issue is already closed
             print("Issue already closed; extra media ignored")
             return {"status": "ok"}
 
         if not state.get("active_flow"):
-            # Customer sent only media first - ask only once
             if current - last_media_ts < MEDIA_BURST_SECONDS:
                 print("Initial media burst: no extra reply")
                 return {"status": "ok"}
 
+            state["menu_shown"] = False
             state["active_flow"] = "troubleshooting"
             state["step"] = "ask_problem"
             state["waiting_human"] = False
@@ -478,7 +621,6 @@ async def webhook(request: Request):
             send_message_once(phone, reply, "ask_problem_after_media", force=True)
             return {"status": "ok"}
 
-        # If already in some other flow, ignore burst media unless specifically needed
         if current - last_media_ts < MEDIA_BURST_SECONDS:
             print("Extra media in active flow ignored")
             return {"status": "ok"}
@@ -546,6 +688,7 @@ async def webhook(request: Request):
 
     if detected_intent == "callback":
         reply = "Our team will get back to you shortly."
+        state["menu_shown"] = False
         state["waiting_human"] = True
         state["active_flow"] = ""
         state["step"] = ""
@@ -565,12 +708,14 @@ async def webhook(request: Request):
         else:
             reply = "Please tell us how we can help you. You can message us about warranty, sales inquiry, product issue, or order status."
 
+        state["menu_shown"] = True
         state["last_bot_reply_type"] = "greeting_menu"
         conversation_memory[phone] = state
         send_message_once(phone, reply, "greeting_menu")
         return {"status": "ok"}
 
     if detected_intent == "warranty_policy" and not state.get("active_flow"):
+        state["menu_shown"] = False
         state["last_bot_reply_type"] = "warranty_policy"
         conversation_memory[phone] = state
         send_message_once(phone, WARRANTY_POLICY_TEXT, "warranty_policy", force=True)
@@ -578,6 +723,7 @@ async def webhook(request: Request):
 
     if detected_intent == "warranty_claim":
         reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
+        state["menu_shown"] = False
         state["waiting_human"] = True
         state["active_flow"] = ""
         state["step"] = ""
@@ -587,12 +733,14 @@ async def webhook(request: Request):
         return {"status": "ok"}
 
     if detected_intent == "address":
+        state["menu_shown"] = False
         state["last_bot_reply_type"] = "address"
         conversation_memory[phone] = state
         send_message_once(phone, ADDRESS_TEXT, "address", force=True)
         return {"status": "ok"}
 
     if detected_intent == "order_status" or state.get("active_flow") == "order_status":
+        state["menu_shown"] = False
         state["active_flow"] = "order_status"
         state["step"] = "ask_order_id"
         order_data = state["order_data"]
@@ -623,6 +771,7 @@ async def webhook(request: Request):
         extracted_product = extract_product_name(user_message)
         extracted_problem = user_message if looks_like_problem(user_message) else ""
 
+        state["menu_shown"] = False
         state["active_flow"] = "troubleshooting"
         state["waiting_human"] = False
         state["issue_data"] = {
@@ -677,7 +826,7 @@ async def webhook(request: Request):
             no_media_texts = [
                 "no photo", "photo not available", "video not available",
                 "no video", "not available", "dont have photo", "don't have photo",
-                "dont have video", "don't have video", "nahi hai"
+                "dont have video", "don't have video", "nahi hai", "not possible"
             ]
 
             if any(k in text for k in no_media_texts):
@@ -718,6 +867,7 @@ async def webhook(request: Request):
             return {"status": "ok"}
 
     if detected_intent == "sales" or state.get("active_flow") == "sales":
+        state["menu_shown"] = False
         state["active_flow"] = "sales"
         state["step"] = "collect_sales"
         sales_data = state.get("sales_data", {"product_name": "", "quantity": ""})
@@ -764,6 +914,7 @@ async def webhook(request: Request):
         return {"status": "ok"}
 
     reply = "Please tell us how we can help you. You can message us about warranty, sales inquiry, product issue, or order status."
+    state["menu_shown"] = True
     state["last_bot_reply_type"] = "final_fallback"
     conversation_memory[phone] = state
     send_message_once(phone, reply, "final_fallback")
@@ -772,24 +923,3 @@ async def webhook(request: Request):
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
-
-
-
-def remember_outbound_message(phone: str, message: str):
-    recent_outbound_messages[phone] = {
-        "message": normalize_text(message),
-        "ts": now_ts()
-    }
-
-def is_recent_outbound_echo(phone: str, message: str) -> bool:
-    if not message:
-        return False
-
-    entry = recent_outbound_messages.get(phone)
-    if not entry:
-        return False
-
-    if now_ts() - entry["ts"] > OUTBOUND_ECHO_TTL_SECONDS:
-        return False
-
-    return normalize_text(message) == entry["message"]
