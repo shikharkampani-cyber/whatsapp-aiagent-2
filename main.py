@@ -8,15 +8,16 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 load_dotenv()
+
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL_NAME = os.getenv("OPENAI_MODEL_NAME")
 INTERAKT_API_KEY = os.getenv("INTERAKT_API_KEY")
 
+FINAL_MODEL = OPENAI_MODEL_NAME if OPENAI_MODEL_NAME else "gpt-4.1-mini"
+
 print("OpenAI key loaded:", "Yes" if OPENAI_API_KEY else "No")
 print("Interakt key loaded:", "Yes" if INTERAKT_API_KEY else "No")
 print("Raw OPENAI_MODEL_NAME:", OPENAI_MODEL_NAME)
-
-FINAL_MODEL = OPENAI_MODEL_NAME if OPENAI_MODEL_NAME else "gpt-4.1-mini"
 print("Final model being used:", FINAL_MODEL)
 
 client = OpenAI(api_key=OPENAI_API_KEY)
@@ -27,7 +28,8 @@ processed_message_ids = {}
 recent_reply_tracker = {}
 recent_outbound_messages = {}
 
-WARRANTY_FORM_LINK = "https://forms.gle/Sc9jy9pGhuqBUaZu7"
+WARRANTY_FORM_LINK = "https://forms.gle/35diESZ1qvxMbZPN7"
+WARRANTY_REGISTRATION_LINK = "https://docs.google.com/forms/d/e/1FAIpQLSeVaEc4JjD5WkAOgdS2vhi111K1P0E1I3LRL2jXzzNXbyGGkw/viewform"
 
 ADDRESS_TEXT = """We are an exclusively online business.
 
@@ -44,6 +46,7 @@ WARRANTY_POLICY_TEXT = """Our warranty policy is:
 - Cordless power tools and heat guns: motor is covered.
 - Electric power tools: armature and field coil are covered.
 - Warranty validity is 6 months from purchase date.
+- Warranty does not cover misuse, accidental damage, or issues after 6 months.
 """
 
 PRODUCT_KEYWORDS = [
@@ -188,7 +191,8 @@ def get_default_state():
         },
         "sales_data": {
             "product_name": "",
-            "quantity": ""
+            "quantity": "",
+            "use_case": ""
         },
         "order_data": {
             "order_id": ""
@@ -253,7 +257,8 @@ def looks_like_problem(text: str) -> bool:
         "kaise use", "not start", "not starting", "not run", "not running",
         "damaged box", "box broken", "backing damaged", "worst backing",
         "lost invoice", "invoice lost", "i lost my invoice", "got damage",
-        "switching on", "not switching on"
+        "switching on", "not switching on", "missing part", "missing parts",
+        "different product", "product different", "wrong product"
     ]
     return any(k in norm for k in problem_keywords)
 
@@ -335,7 +340,38 @@ def classify_warranty_subselection(text: str) -> str:
     if norm in {"2", "2.", "two", "claim", "warranty claim"}:
         return "warranty_claim"
 
+    if norm in {"3", "3.", "three", "registration", "register", "warranty register", "warranty registration"}:
+        return "warranty_registration"
+
     return ""
+
+
+def is_angry_customer(text: str) -> bool:
+    norm = normalize_text(text)
+    angry_keywords = [
+        "worst", "bad service", "useless", "fraud", "fake", "angry",
+        "very bad", "pathetic", "complaint", "idiot", "nonsense"
+    ]
+    return any(k in norm for k in angry_keywords)
+
+
+def is_bulk_order(text: str) -> bool:
+    norm = normalize_text(text)
+    if any(k in norm for k in ["bulk", "dealer", "distributor", "wholesale"]):
+        return True
+
+    qty = extract_quantity(text)
+    if qty and qty.isdigit() and int(qty) >= 20:
+        return True
+
+    return False
+
+
+def is_payment_issue(text: str) -> bool:
+    norm = normalize_text(text)
+    return any(k in norm for k in [
+        "payment", "paid", "upi", "refund", "money", "amount deducted", "transaction failed"
+    ])
 
 
 def classify_intent(message: str) -> str:
@@ -351,8 +387,13 @@ def classify_intent(message: str) -> str:
         return "callback"
 
     if any(k in text for k in [
+        "register warranty", "warranty register", "warranty registration", "how to register warranty"
+    ]):
+        return "warranty_registration"
+
+    if any(k in text for k in [
         "claim warranty", "warranty claim", "want to claim warranty",
-        "register warranty", "claim my warranty", "warranty form"
+        "claim my warranty", "warranty form"
     ]):
         return "warranty_claim"
 
@@ -376,6 +417,21 @@ def classify_intent(message: str) -> str:
         return "order_status"
 
     if any(k in text for k in [
+        "invoice", "lost invoice", "invoice lost", "i lost my invoice", "need invoice"
+    ]):
+        return "invoice_help"
+
+    if any(k in text for k in [
+        "missing part", "missing parts", "part missing", "parts missing"
+    ]):
+        return "missing_parts"
+
+    if any(k in text for k in [
+        "different product", "product different", "wrong product", "looks different"
+    ]):
+        return "product_difference"
+
+    if any(k in text for k in [
         "price", "rate", "quotation", "quote", "buy", "purchase",
         "dealer", "bulk", "quantity", "kitna", "cost", "chahiye",
         "best price", "wholesale", "distributor"
@@ -394,9 +450,11 @@ def classify_intent(message: str) -> str:
     ]):
         return "troubleshooting"
 
+    print("Calling OpenAI with model:", FINAL_MODEL)
+
     try:
         response = client.responses.create(
-            model="gpt-4.1-mini",
+            model=FINAL_MODEL,
             input=[
                 {
                     "role": "system",
@@ -405,11 +463,15 @@ def classify_intent(message: str) -> str:
 Classify the customer's latest message into exactly one of these labels:
 greeting
 warranty_policy
+warranty_registration
 warranty_claim
 address
 sales
 troubleshooting
 order_status
+invoice_help
+missing_parts
+product_difference
 callback
 unclear
 
@@ -421,9 +483,10 @@ Return only one label.
         )
         label = response.output_text.strip().lower()
         if label in {
-            "greeting", "warranty_policy", "warranty_claim",
-            "address", "sales", "troubleshooting",
-            "order_status", "callback", "unclear"
+            "greeting", "warranty_policy", "warranty_registration", "warranty_claim",
+            "address", "sales", "troubleshooting", "order_status",
+            "invoice_help", "missing_parts", "product_difference",
+            "callback", "unclear"
         }:
             return label
     except Exception as e:
@@ -505,6 +568,17 @@ async def webhook(request: Request):
     print("Customer:", user_message)
     print("Current state:", state)
 
+    if is_angry_customer(text) or is_payment_issue(text):
+        reply = "Our support team will review this and get back to you shortly."
+        state["menu_shown"] = False
+        state["waiting_human"] = True
+        state["active_flow"] = ""
+        state["step"] = ""
+        state["last_bot_reply_type"] = "escalation"
+        conversation_memory[phone] = state
+        send_message_once(phone, reply, "escalation", force=True)
+        return {"status": "ok"}
+
     if state.get("waiting_human") and is_vague_followup(text):
         reply = "Your request has already been noted. Our team will get back to you soon."
         state["last_bot_reply_type"] = "waiting_human_followup"
@@ -520,7 +594,7 @@ async def webhook(request: Request):
             state["last_bot_reply_type"] = "warranty_menu_selected"
             conversation_memory[phone] = state
 
-            reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim"
+            reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim\n3. Warranty registration"
             send_message_once(phone, reply, "warranty_menu_selected", force=True)
             return {"status": "ok"}
 
@@ -560,17 +634,31 @@ async def webhook(request: Request):
             return {"status": "ok"}
 
         if warranty_subselection == "warranty_claim":
-            reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
             state["menu_shown"] = False
-            state["waiting_human"] = True
-            state["active_flow"] = ""
-            state["step"] = ""
-            state["last_bot_reply_type"] = "warranty_claim"
+            state["active_flow"] = "warranty_claim"
+            state["step"] = "ask_invoice_video"
+            state["waiting_human"] = False
+            state["last_bot_reply_type"] = "warranty_claim_start"
             conversation_memory[phone] = state
-            send_message_once(phone, reply, "warranty_claim", force=True)
+            reply = "Please share:\n1. Invoice\n2. Video of the issue"
+            send_message_once(phone, reply, "warranty_claim_start", force=True)
             return {"status": "ok"}
 
-        reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim"
+        if warranty_subselection == "warranty_registration":
+            state["menu_shown"] = False
+            state["active_flow"] = ""
+            state["step"] = ""
+            state["last_bot_reply_type"] = "warranty_registration"
+            conversation_memory[phone] = state
+            reply = (
+                "Please register your product using the 12-digit code provided in your package using this link:\n"
+                f"{WARRANTY_REGISTRATION_LINK}\n\n"
+                "The 12-digit code is available in the parcel/package."
+            )
+            send_message_once(phone, reply, "warranty_registration", force=True)
+            return {"status": "ok"}
+
+        reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim\n3. Warranty registration"
         state["last_bot_reply_type"] = "warranty_menu_followup"
         conversation_memory[phone] = state
         send_message_once(phone, reply, "warranty_menu_followup")
@@ -582,6 +670,32 @@ async def webhook(request: Request):
         last_media_ts = state.get("last_media_ts", 0)
         state["last_media_ts"] = current
         conversation_memory[phone] = state
+
+        if state.get("active_flow") == "warranty_claim" and state.get("step") == "ask_invoice_video":
+            state["step"] = "send_claim_form"
+            state["last_bot_reply_type"] = "warranty_claim_form"
+            conversation_memory[phone] = state
+            reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
+            send_message_once(phone, reply, "warranty_claim_form", force=True)
+            return {"status": "ok"}
+
+        if state.get("active_flow") == "missing_parts" and state.get("step") == "ask_invoice_media":
+            state["waiting_human"] = True
+            state["step"] = "done"
+            state["last_bot_reply_type"] = "missing_parts_closed"
+            conversation_memory[phone] = state
+            reply = "Thank you. Our support team will review and get back to you."
+            send_message_once(phone, reply, "missing_parts_closed", force=True)
+            return {"status": "ok"}
+
+        if state.get("active_flow") == "product_difference" and state.get("step") == "ask_product_media":
+            state["waiting_human"] = True
+            state["step"] = "done"
+            state["last_bot_reply_type"] = "product_difference_closed"
+            conversation_memory[phone] = state
+            reply = "Thank you. Our support team will review and get back to you."
+            send_message_once(phone, reply, "product_difference_closed", force=True)
+            return {"status": "ok"}
 
         if state.get("waiting_human"):
             if current - last_media_ts < MEDIA_BURST_SECONDS:
@@ -701,6 +815,20 @@ async def webhook(request: Request):
         send_message_once(phone, reply, "callback", force=True)
         return {"status": "ok"}
 
+    if detected_intent == "warranty_registration":
+        state["menu_shown"] = False
+        state["active_flow"] = ""
+        state["step"] = ""
+        state["last_bot_reply_type"] = "warranty_registration"
+        conversation_memory[phone] = state
+        reply = (
+            "Please register your product using the 12-digit code provided in your package using this link:\n"
+            f"{WARRANTY_REGISTRATION_LINK}\n\n"
+            "The 12-digit code is available in the parcel/package."
+        )
+        send_message_once(phone, reply, "warranty_registration", force=True)
+        return {"status": "ok"}
+
     if detected_intent in {"greeting", "unclear"} and not state.get("active_flow"):
         if len(text) <= 5 or text in ["hi", "hello", "hii", "hey", "namaste", "koi hai", "tomahawk"]:
             reply = (
@@ -726,14 +854,14 @@ async def webhook(request: Request):
         return {"status": "ok"}
 
     if detected_intent == "warranty_claim":
-        reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
         state["menu_shown"] = False
-        state["waiting_human"] = True
-        state["active_flow"] = ""
-        state["step"] = ""
-        state["last_bot_reply_type"] = "warranty_claim"
+        state["active_flow"] = "warranty_claim"
+        state["step"] = "ask_invoice_video"
+        state["waiting_human"] = False
+        state["last_bot_reply_type"] = "warranty_claim_start"
         conversation_memory[phone] = state
-        send_message_once(phone, reply, "warranty_claim", force=True)
+        reply = "Please share:\n1. Invoice\n2. Video of the issue"
+        send_message_once(phone, reply, "warranty_claim_start", force=True)
         return {"status": "ok"}
 
     if detected_intent == "address":
@@ -741,6 +869,46 @@ async def webhook(request: Request):
         state["last_bot_reply_type"] = "address"
         conversation_memory[phone] = state
         send_message_once(phone, ADDRESS_TEXT, "address", force=True)
+        return {"status": "ok"}
+
+    if detected_intent == "invoice_help":
+        state["menu_shown"] = False
+        state["waiting_human"] = True
+        state["active_flow"] = "invoice_help"
+        state["step"] = "done"
+        state["last_bot_reply_type"] = "invoice_help"
+        conversation_memory[phone] = state
+        reply = (
+            "If you ordered from Amazon, please check Your Orders > Invoice.\n"
+            "If you ordered from Flipkart, please open My Orders and download the invoice from the order details page.\n\n"
+            "If needed, please share:\n1. Order ID\n2. Platform name"
+        )
+        send_message_once(phone, reply, "invoice_help", force=True)
+        return {"status": "ok"}
+
+    if detected_intent == "missing_parts":
+        state["menu_shown"] = False
+        state["active_flow"] = "missing_parts"
+        state["step"] = "ask_invoice_media"
+        state["waiting_human"] = False
+        state["last_bot_reply_type"] = "missing_parts"
+        conversation_memory[phone] = state
+        reply = "Please share:\n1. Invoice\n2. Photo or short video of the product/package"
+        send_message_once(phone, reply, "missing_parts", force=True)
+        return {"status": "ok"}
+
+    if detected_intent == "product_difference":
+        state["menu_shown"] = False
+        state["active_flow"] = "product_difference"
+        state["step"] = "ask_product_media"
+        state["waiting_human"] = False
+        state["last_bot_reply_type"] = "product_difference"
+        conversation_memory[phone] = state
+        reply = (
+            "The product may look slightly different, but the technical features may still be the same.\n\n"
+            "Please share:\n1. Product name\n2. Photo or short video"
+        )
+        send_message_once(phone, reply, "product_difference", force=True)
         return {"status": "ok"}
 
     if detected_intent == "order_status" or state.get("active_flow") == "order_status":
@@ -796,6 +964,23 @@ async def webhook(request: Request):
         conversation_memory[phone] = state
         send_message_once(phone, "Please share:\n1. Product name\n2. What problem you are facing", "ask_product_problem", force=True)
         return {"status": "ok"}
+
+    if state.get("active_flow") == "warranty_claim":
+        if state.get("step") == "ask_invoice_video":
+            reply = "Please share:\n1. Invoice\n2. Video of the issue"
+            state["last_bot_reply_type"] = "warranty_claim_followup"
+            conversation_memory[phone] = state
+            send_message_once(phone, reply, "warranty_claim_followup")
+            return {"status": "ok"}
+
+        if state.get("step") == "send_claim_form":
+            reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
+            state["waiting_human"] = True
+            state["step"] = "done"
+            state["last_bot_reply_type"] = "warranty_claim_form_repeat"
+            conversation_memory[phone] = state
+            send_message_once(phone, reply, "warranty_claim_form_repeat")
+            return {"status": "ok"}
 
     if state.get("active_flow") == "troubleshooting":
         issue_data = state["issue_data"]
@@ -874,7 +1059,7 @@ async def webhook(request: Request):
         state["menu_shown"] = False
         state["active_flow"] = "sales"
         state["step"] = "collect_sales"
-        sales_data = state.get("sales_data", {"product_name": "", "quantity": ""})
+        sales_data = state.get("sales_data", {"product_name": "", "quantity": "", "use_case": ""})
 
         extracted_product = extract_product_name(user_message)
         extracted_quantity = extract_quantity(user_message)
@@ -885,8 +1070,20 @@ async def webhook(request: Request):
         if extracted_quantity and not sales_data["quantity"]:
             sales_data["quantity"] = extracted_quantity
 
+        if any(k in text for k in ["for home", "home use", "shop use", "industrial", "professional", "use case"]):
+            sales_data["use_case"] = user_message
+
         state["sales_data"] = sales_data
         conversation_memory[phone] = state
+
+        if is_bulk_order(user_message):
+            reply = "Thank you. Our team will review this bulk inquiry and get back to you shortly."
+            state["waiting_human"] = True
+            state["step"] = "done"
+            state["last_bot_reply_type"] = "bulk_sales_escalation"
+            conversation_memory[phone] = state
+            send_message_once(phone, reply, "bulk_sales_escalation", force=True)
+            return {"status": "ok"}
 
         if not sales_data["product_name"] and not sales_data["quantity"]:
             reply = "Please share:\n1. Which item you need\n2. Quantity required"
