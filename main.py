@@ -50,20 +50,34 @@ WARRANTY_POLICY_TEXT = """Our warranty policy is:
 """
 
 PRODUCT_KEYWORDS = [
+    "cleaning blower",
+    "wireless blower",
+    "leaf blower",
+    "cordless air blower",
+    "impact wrench",
+    "impact drill",
+    "impact driver",
+    "cordless screwdriver",
+    "drill machine",
+    "mini chainsaw",
+    "chain saw",
+    "chainsaw",
     "laser level",
     "laser leveller",
     "laser leveler",
     "distance meter",
     "heat gun",
     "drill bits",
-    "bits",
+    "drill bit",
+    "chain tensioner",
+    "chain tensioner kit",
+    "battery",
+    "charger",
     "sprayer",
     "drill",
     "laser",
     "grinder",
     "blower",
-    "battery",
-    "charger",
     "welding",
     "compressor",
     "polisher",
@@ -100,6 +114,31 @@ def normalize_text(text: str) -> str:
 
 def now_ts() -> float:
     return time.time()
+
+
+def load_state(phone: str):
+    if phone not in conversation_memory:
+        conversation_memory[phone] = get_default_state()
+    return conversation_memory[phone]
+
+
+def smart_extract_all_entities(state, user_message):
+    extracted_product = extract_product_name(user_message)
+
+    if extracted_product and not state["issue_data"].get("product_name"):
+        state["issue_data"]["product_name"] = extracted_product
+
+    if looks_like_problem(user_message):
+        state["issue_data"]["problem"] = user_message
+
+    extracted_qty = extract_quantity(user_message)
+    if extracted_product and not state["sales_data"].get("product_name"):
+        state["sales_data"]["product_name"] = extracted_product
+
+    if extracted_qty and not state["sales_data"].get("quantity"):
+        state["sales_data"]["quantity"] = extracted_qty
+
+    return state
 
 
 def cleanup_old_entries():
@@ -143,22 +182,26 @@ def is_recent_outbound_echo(phone: str, message: str) -> bool:
 
 
 def send_interakt_message(phone: str, message: str):
-    response = requests.post(
-        "https://api.interakt.ai/v1/public/message/",
-        headers={
-            "Authorization": f"Basic {INTERAKT_API_KEY}",
-            "Content-Type": "application/json"
-        },
-        json={
-            "countryCode": "+91",
-            "phoneNumber": phone,
-            "type": "Text",
-            "data": {"message": message}
-        },
-        timeout=30
-    )
-    remember_outbound_message(phone, message)
-    print("Interakt response:", response.status_code, response.text)
+    try:
+        response = requests.post(
+            "https://api.interakt.ai/v1/public/message/",
+            headers={
+                "Authorization": f"Basic {INTERAKT_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "countryCode": "+91",
+                "phoneNumber": phone,
+                "type": "Text",
+                "data": {"message": message}
+            },
+            timeout=30
+        )
+        response.raise_for_status()
+        remember_outbound_message(phone, message)
+        print("Interakt response:", response.status_code, response.text)
+    except requests.RequestException as e:
+        print("Interakt send error:", e)
 
 
 def send_message_once(phone: str, message: str, reply_key: str, force: bool = False):
@@ -192,7 +235,8 @@ def get_default_state():
         "sales_data": {
             "product_name": "",
             "quantity": "",
-            "use_case": ""
+            "use_case": "",
+            "spare_part_name": ""
         },
         "order_data": {
             "order_id": ""
@@ -257,10 +301,66 @@ def looks_like_problem(text: str) -> bool:
         "kaise use", "not start", "not starting", "not run", "not running",
         "damaged box", "box broken", "backing damaged", "worst backing",
         "lost invoice", "invoice lost", "i lost my invoice", "got damage",
-        "switching on", "not switching on", "missing part", "missing parts",
-        "different product", "product different", "wrong product"
+        "switching on", "not switching on", "motor got damage", "motor problem",
+        "unable to tight chain", "unable to tighten chain", "sort problem", "short problem"
     ]
     return any(k in norm for k in problem_keywords)
+
+
+def is_already_submitted_message(text: str) -> bool:
+    norm = normalize_text(text)
+    phrases = [
+        "already submitted", "already filled", "already sent", "already shared",
+        "sent the form", "filled the form", "submitted the form",
+        "i have sent the form", "i have filled the form", "i have send a form",
+        "form some days ago", "parcel receipt shared", "delivery report shared",
+        "item delivered", "parcel delivered", "speed post delivered",
+        "all details submitted", "already sent photo", "already sent video",
+        "already sent invoice", "already submitted form", "already submitted claim",
+        "whatsapped parcel receipt", "warranty claim submitted", "already sent parcel",
+        "already done", "done now what", "already completed", "all formalities completed",
+        "completed all formalities", "already sent receipt", "already sent tracking"
+    ]
+    return any(p in norm for p in phrases)
+
+
+def is_parcel_update(text: str) -> bool:
+    norm = normalize_text(text)
+    return any(k in norm for k in [
+        "parcel sent", "parcel delivered", "item delivered", "tracking report",
+        "delivery report", "speed post delivered", "courier receipt",
+        "parcel receipt", "sent by speed post", "sent it already",
+        "delivered to you", "receipt and photo", "tracking report",
+        "delivery report today", "item sent by speed post", "parcel photo"
+    ])
+
+
+def is_spare_part_request(text: str) -> bool:
+    norm = normalize_text(text)
+    return any(k in norm for k in [
+        "spare", "spare part", "spare parts", "kit", "chain tensioner",
+        "part chahiye", "need part", "wanted spare", "accessory", "attachment",
+        "new battery", "battery order", "battery chahiye", "needle", "drill needle",
+        "drill bits", "drill bit"
+    ])
+
+
+def is_usage_help(text: str) -> bool:
+    norm = normalize_text(text)
+    return any(k in norm for k in [
+        "how to use", "kaise use", "how to install", "fit bit",
+        "video", "user guidance", "how to fit", "installation",
+        "how to install bit", "how to fit bit", "install bit"
+    ])
+
+
+def is_contact_issue(text: str) -> bool:
+    norm = normalize_text(text)
+    return any(k in norm for k in [
+        "contact number switched off", "number switched off", "phone switched off",
+        "call not connecting", "could not connect", "not reachable", "phone off",
+        "contact number off", "your contact number", "call you but could not connect"
+    ])
 
 
 def extract_product_name(text: str) -> str:
@@ -270,9 +370,20 @@ def extract_product_name(text: str) -> str:
         if product in norm:
             return product
 
-    model_match = re.search(r"\b([A-Za-z]{2,20}[- ]?\d{1,8}[A-Za-z0-9\-]*)\b", text)
-    if model_match:
-        return model_match.group(1)
+    model_patterns = [
+        r"\b([A-Za-z]{2,20}[- ]?\d{1,8}[A-Za-z0-9\-]*)\b",
+        r"\b(tcs[- ]?\d{2,5})\b",
+        r"\b(tlb[- ]?\d{2,5})\b",
+        r"\b(tcd[- ]?\d{2,5}[a-z]?)\b",
+        r"\b(tur[- ]?\d{2,5})\b",
+        r"\b(t7400)\b",
+        r"\b(hgv[- ]?\d{2,5})\b",
+    ]
+
+    for pattern in model_patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
 
     return ""
 
@@ -357,7 +468,7 @@ def is_angry_customer(text: str) -> bool:
 
 def is_bulk_order(text: str) -> bool:
     norm = normalize_text(text)
-    if any(k in norm for k in ["bulk", "dealer", "distributor", "wholesale"]):
+    if any(k in norm for k in ["bulk", "dealer", "distributor", "wholesale", "resale"]):
         return True
 
     qty = extract_quantity(text)
@@ -380,11 +491,17 @@ def classify_intent(message: str) -> str:
     if text in ["hi", "hello", "hii", "hey", "namaste", "koi hai", "tomahawk"]:
         return "greeting"
 
+    if is_contact_issue(text):
+        return "contact_issue"
+
     if any(k in text for k in [
         "call me", "callback", "call back", "urgent", "talk to someone",
         "speak to someone", "contact me", "phone karo", "call please"
     ]):
         return "callback"
+
+    if is_parcel_update(text):
+        return "parcel_update"
 
     if any(k in text for k in [
         "register warranty", "warranty register", "warranty registration", "how to register warranty"
@@ -412,7 +529,8 @@ def classify_intent(message: str) -> str:
 
     if any(k in text for k in [
         "where is my order", "where my order", "order status", "track my order",
-        "track order", "order not received", "order kaha hai", "delivery status"
+        "track order", "order not received", "order kaha hai", "delivery status",
+        "docket", "courier contact number"
     ]):
         return "order_status"
 
@@ -431,10 +549,16 @@ def classify_intent(message: str) -> str:
     ]):
         return "product_difference"
 
+    if is_spare_part_request(text):
+        return "spare_parts"
+
+    if is_usage_help(text):
+        return "usage_help"
+
     if any(k in text for k in [
         "price", "rate", "quotation", "quote", "buy", "purchase",
         "dealer", "bulk", "quantity", "kitna", "cost", "chahiye",
-        "best price", "wholesale", "distributor"
+        "best price", "wholesale", "distributor", "milega", "available"
     ]):
         return "sales"
 
@@ -446,7 +570,7 @@ def classify_intent(message: str) -> str:
         "help me", "please help", "kaise use", "use kaise",
         "damaged box", "box broken", "backing damaged", "worst backing",
         "invoice lost", "lost invoice", "i lost my invoice", "got damage", "damaged product",
-        "switching on", "not switching on"
+        "switching on", "not switching on", "motor problem", "sort problem", "short problem"
     ]):
         return "troubleshooting"
 
@@ -473,6 +597,10 @@ invoice_help
 missing_parts
 product_difference
 callback
+spare_parts
+usage_help
+parcel_update
+contact_issue
 unclear
 
 Return only one label.
@@ -486,7 +614,8 @@ Return only one label.
             "greeting", "warranty_policy", "warranty_registration", "warranty_claim",
             "address", "sales", "troubleshooting", "order_status",
             "invoice_help", "missing_parts", "product_difference",
-            "callback", "unclear"
+            "callback", "spare_parts", "usage_help", "parcel_update",
+            "contact_issue", "unclear"
         }:
             return label
     except Exception as e:
@@ -555,10 +684,11 @@ async def webhook(request: Request):
         print("Duplicate event ignored:", message_id)
         return {"status": "ignored"}
 
-    state = conversation_memory.get(phone, get_default_state())
+    state = load_state(phone)
+    state = smart_extract_all_entities(state, user_message)
+
     text = normalize_text(user_message)
     current = now_ts()
-
     state["last_user_message_ts"] = current
 
     menu_selection = classify_menu_selection(user_message)
@@ -578,6 +708,16 @@ async def webhook(request: Request):
         conversation_memory[phone] = state
         send_message_once(phone, reply, "escalation", force=True)
         return {"status": "ok"}
+
+    if is_already_submitted_message(user_message):
+        if state.get("active_flow") in {"warranty_claim", "troubleshooting", "missing_parts", "product_difference"} or state.get("waiting_human"):
+            reply = "Thank you. We have noted this. Our team will review and get back to you soon."
+            state["waiting_human"] = True
+            state["step"] = "done"
+            state["last_bot_reply_type"] = "already_submitted_ack"
+            conversation_memory[phone] = state
+            send_message_once(phone, reply, "already_submitted_ack", force=True)
+            return {"status": "ok"}
 
     if state.get("waiting_human") and is_vague_followup(text):
         reply = "Your request has already been noted. Our team will get back to you soon."
@@ -651,8 +791,9 @@ async def webhook(request: Request):
             state["last_bot_reply_type"] = "warranty_registration"
             conversation_memory[phone] = state
             reply = (
-                "Please register your product using using this link:\n"
+                "Please register your product using this link:\n"
                 f"{WARRANTY_REGISTRATION_LINK}\n\n"
+                "The 12-digit code is available in the parcel/package."
             )
             send_message_once(phone, reply, "warranty_registration", force=True)
             return {"status": "ok"}
@@ -793,6 +934,13 @@ async def webhook(request: Request):
             send_message_once(phone, reply, "order_followup")
             return {"status": "ok"}
 
+        if state["active_flow"] == "spare_parts":
+            reply = "Please share:\n1. Product name\n2. Which spare part you need"
+            state["last_bot_reply_type"] = "spare_parts_followup"
+            conversation_memory[phone] = state
+            send_message_once(phone, reply, "spare_parts_followup")
+            return {"status": "ok"}
+
     if state.get("active_flow") == "troubleshooting" and detected_intent == "warranty_policy":
         if state.get("step") == "ask_photo":
             reply = WARRANTY_POLICY_TEXT + "\n\nIf possible, please also send a photo or short video of the issue."
@@ -803,8 +951,22 @@ async def webhook(request: Request):
         send_message_once(phone, reply, "warranty_policy_side_question")
         return {"status": "ok"}
 
+    if detected_intent == "contact_issue":
+        reply = "We are currently available on WhatsApp. Please share your query here and we will assist you."
+        state["menu_shown"] = False
+        state["waiting_human"] = False
+        state["active_flow"] = ""
+        state["step"] = ""
+        state["last_bot_reply_type"] = "contact_issue"
+        conversation_memory[phone] = state
+        send_message_once(phone, reply, "contact_issue", force=True)
+        return {"status": "ok"}
+
     if detected_intent == "callback":
-        reply = "Our team will get back to you shortly."
+        if re.search(r"\b\d{10}\b", user_message):
+            reply = "Thank you. Our team will get back to you shortly."
+        else:
+            reply = "Please share your alternate number. Our team will get back to you shortly."
         state["menu_shown"] = False
         state["waiting_human"] = True
         state["active_flow"] = ""
@@ -812,6 +974,18 @@ async def webhook(request: Request):
         state["last_bot_reply_type"] = "callback"
         conversation_memory[phone] = state
         send_message_once(phone, reply, "callback", force=True)
+        return {"status": "ok"}
+
+    if detected_intent == "parcel_update":
+        state["menu_shown"] = False
+        state["waiting_human"] = True
+        state["active_flow"] = "warranty_claim"
+        state["step"] = "done"
+        state["last_bot_reply_type"] = "parcel_update_ack"
+        conversation_memory[phone] = state
+
+        reply = "Thank you. We have noted this update. Our team will review and get back to you soon."
+        send_message_once(phone, reply, "parcel_update_ack", force=True)
         return {"status": "ok"}
 
     if detected_intent == "warranty_registration":
@@ -828,7 +1002,7 @@ async def webhook(request: Request):
         send_message_once(phone, reply, "warranty_registration", force=True)
         return {"status": "ok"}
 
-    if detected_intent in {"greeting", "unclear"} and not state.get("active_flow"):
+    if detected_intent in {"greeting", "unclear"} and not state.get("active_flow") and not state.get("menu_shown"):
         if len(text) <= 5 or text in ["hi", "hello", "hii", "hey", "namaste", "koi hai", "tomahawk"]:
             reply = (
                 "Hi, thank you for contacting Tomahawk Tools. How may we help you?\n\n"
@@ -910,6 +1084,43 @@ async def webhook(request: Request):
         send_message_once(phone, reply, "product_difference", force=True)
         return {"status": "ok"}
 
+    if detected_intent == "usage_help":
+        state["menu_shown"] = False
+        state["waiting_human"] = True
+        state["active_flow"] = "usage_help"
+        state["step"] = "done"
+        state["last_bot_reply_type"] = "usage_help"
+        conversation_memory[phone] = state
+
+        extracted_product = extract_product_name(user_message)
+        if extracted_product:
+            reply = "Thank you. Our team will help you with the guidance and get back to you shortly."
+        else:
+            reply = "Please share the full product name or model number. Our team will help you with the guidance."
+        send_message_once(phone, reply, "usage_help", force=True)
+        return {"status": "ok"}
+
+    if detected_intent == "spare_parts":
+        state["menu_shown"] = False
+        state["active_flow"] = "spare_parts"
+        state["step"] = "collect_spare_part_details"
+        state["waiting_human"] = False
+
+        extracted_product = extract_product_name(user_message)
+        if extracted_product:
+            state["sales_data"]["product_name"] = extracted_product
+
+        state["last_bot_reply_type"] = "spare_parts_start"
+        conversation_memory[phone] = state
+
+        if extracted_product:
+            reply = "Thank you. Please share which spare part you need."
+        else:
+            reply = "Please share:\n1. Product name\n2. Which spare part you need"
+
+        send_message_once(phone, reply, "spare_parts_start", force=True)
+        return {"status": "ok"}
+
     if detected_intent == "order_status" or state.get("active_flow") == "order_status":
         state["menu_shown"] = False
         state["active_flow"] = "order_status"
@@ -966,19 +1177,44 @@ async def webhook(request: Request):
 
     if state.get("active_flow") == "warranty_claim":
         if state.get("step") == "ask_invoice_video":
+            if "done" in text or "filled" in text or "submitted" in text:
+                state["step"] = "done"
+                state["waiting_human"] = True
+                state["last_bot_reply_type"] = "warranty_claim_done"
+                conversation_memory[phone] = state
+
+                reply = "Thank you. Our team will review your claim and get back to you shortly."
+                send_message_once(phone, reply, "warranty_claim_done", force=True)
+                return {"status": "ok"}
+
             reply = "Please share:\n1. Invoice\n2. Video of the issue"
-            state["last_bot_reply_type"] = "warranty_claim_followup"
+            state["last_bot_reply_type"] = "warranty_claim_reminder"
             conversation_memory[phone] = state
-            send_message_once(phone, reply, "warranty_claim_followup")
+            send_message_once(phone, reply, "warranty_claim_reminder")
             return {"status": "ok"}
 
         if state.get("step") == "send_claim_form":
+            if any(k in text for k in ["done", "filled", "submitted", "already submitted", "already filled"]):
+                state["waiting_human"] = True
+                state["step"] = "done"
+                state["last_bot_reply_type"] = "warranty_claim_done"
+                conversation_memory[phone] = state
+
+                reply = "Thank you. Our team will review your claim and get back to you shortly."
+                send_message_once(phone, reply, "warranty_claim_done", force=True)
+                return {"status": "ok"}
+
             reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
-            state["waiting_human"] = True
-            state["step"] = "done"
             state["last_bot_reply_type"] = "warranty_claim_form_repeat"
             conversation_memory[phone] = state
             send_message_once(phone, reply, "warranty_claim_form_repeat")
+            return {"status": "ok"}
+
+        if state.get("step") == "done":
+            reply = "Your request has already been noted. Our team will get back to you soon."
+            state["last_bot_reply_type"] = "warranty_claim_waiting"
+            conversation_memory[phone] = state
+            send_message_once(phone, reply, "warranty_claim_waiting")
             return {"status": "ok"}
 
     if state.get("active_flow") == "troubleshooting":
@@ -993,7 +1229,7 @@ async def webhook(request: Request):
 
             if looks_like_problem(user_message):
                 issue_data["problem"] = user_message
-            elif not issue_data["problem"]:
+            elif not issue_data["problem"] and not is_vague_followup(text):
                 issue_data["problem"] = user_message
 
             state["issue_data"] = issue_data
@@ -1002,6 +1238,12 @@ async def webhook(request: Request):
                 state["last_bot_reply_type"] = "ask_product_only"
                 conversation_memory[phone] = state
                 send_message_once(phone, "Please share the product name.", "ask_product_only")
+                return {"status": "ok"}
+
+            if not issue_data["problem"]:
+                state["last_bot_reply_type"] = "ask_problem_only"
+                conversation_memory[phone] = state
+                send_message_once(phone, "Please tell us what problem you are facing with the product.", "ask_problem_only")
                 return {"status": "ok"}
 
             state["step"] = "ask_photo"
@@ -1014,7 +1256,8 @@ async def webhook(request: Request):
             no_media_texts = [
                 "no photo", "photo not available", "video not available",
                 "no video", "not available", "dont have photo", "don't have photo",
-                "dont have video", "don't have video", "nahi hai", "not possible"
+                "dont have video", "don't have video", "nahi hai", "not possible",
+                "already sent"
             ]
 
             if any(k in text for k in no_media_texts):
@@ -1054,11 +1297,42 @@ async def webhook(request: Request):
             send_message_once(phone, reply, "issue_waiting_human")
             return {"status": "ok"}
 
+    if state.get("active_flow") == "spare_parts":
+        sales_data = state["sales_data"]
+        extracted_product = extract_product_name(user_message)
+
+        if extracted_product and not sales_data["product_name"]:
+            sales_data["product_name"] = extracted_product
+
+        if not sales_data.get("spare_part_name") and not extracted_product and not is_vague_followup(text):
+            sales_data["spare_part_name"] = user_message
+
+        state["sales_data"] = sales_data
+        conversation_memory[phone] = state
+
+        if not sales_data["product_name"]:
+            reply = "Please share the product name."
+            send_message_once(phone, reply, "spare_parts_ask_product")
+            return {"status": "ok"}
+
+        if not sales_data["spare_part_name"]:
+            reply = "Please share which spare part you need."
+            send_message_once(phone, reply, "spare_parts_need_name")
+            return {"status": "ok"}
+
+        state["waiting_human"] = True
+        state["step"] = "done"
+        state["last_bot_reply_type"] = "spare_parts_closed"
+        conversation_memory[phone] = state
+        reply = "Thank you. Our team will check availability and get back to you shortly."
+        send_message_once(phone, reply, "spare_parts_closed", force=True)
+        return {"status": "ok"}
+
     if detected_intent == "sales" or state.get("active_flow") == "sales":
         state["menu_shown"] = False
         state["active_flow"] = "sales"
         state["step"] = "collect_sales"
-        sales_data = state.get("sales_data", {"product_name": "", "quantity": "", "use_case": ""})
+        sales_data = state.get("sales_data", {"product_name": "", "quantity": "", "use_case": "", "spare_part_name": ""})
 
         extracted_product = extract_product_name(user_message)
         extracted_quantity = extract_quantity(user_message)
@@ -1069,7 +1343,7 @@ async def webhook(request: Request):
         if extracted_quantity and not sales_data["quantity"]:
             sales_data["quantity"] = extracted_quantity
 
-        if any(k in text for k in ["for home", "home use", "shop use", "industrial", "professional", "use case"]):
+        if any(k in text for k in ["for home", "home use", "shop use", "industrial", "professional", "use case", "resale"]):
             sales_data["use_case"] = user_message
 
         state["sales_data"] = sales_data
