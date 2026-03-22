@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import time
@@ -653,7 +654,114 @@ def should_ignore_event(payload: dict, phone: str, user_message: str) -> bool:
         return True
 
     return False
+def normalize_phone(phone: str) -> str:
+    if not phone:
+        return ""
+    return re.sub(r"\D", "", str(phone))
 
+
+def is_spares_allowed_sender(phone: str) -> bool:
+    return normalize_phone(phone) in SPARES_ALLOWED_SENDERS
+
+
+def extract_spare_request_structured(message_text: str) -> dict:
+    if not OPENAI_API_KEY:
+        raise ValueError("OPENAI_API_KEY is missing")
+
+    prompt = f"""
+Extract spare-part request details from this WhatsApp message.
+
+Message:
+{message_text}
+
+Return only valid JSON with this exact structure:
+{{
+  "is_spare_request": true,
+  "product_name": "",
+  "spare_part_name": "",
+  "quantity": "",
+  "urgency": "normal",
+  "confidence": 0.0
+}}
+
+Rules:
+- quantity should be a string
+- urgency should be one of: low, normal, urgent
+- confidence should be a number between 0 and 1
+- if product name is missing, keep it empty
+- if spare part name is missing, keep it empty
+- if this is not a spare request, set is_spare_request to false
+- return JSON only
+"""
+
+    response = client.responses.create(
+        model=FINAL_MODEL,
+        input=prompt
+    )
+
+    raw_output = (response.output_text or "").strip()
+    print("RAW SPARES OPENAI OUTPUT:", repr(raw_output))
+
+    if not raw_output:
+        raise ValueError("OpenAI returned empty output for spares flow")
+
+    raw_output = raw_output.replace("```json", "").replace("```", "").strip()
+    parsed = json.loads(raw_output)
+    parsed["confidence"] = float(parsed.get("confidence", 0) or 0)
+
+    return parsed
+
+
+def append_spares_to_sheet(sender_phone: str, raw_message: str, extracted: dict):
+    response = requests.post(
+        GOOGLE_SCRIPT_URL,
+        json={
+            "sender": sender_phone,
+            "message": raw_message,
+            "product_name": extracted.get("product_name", ""),
+            "spare_part_name": extracted.get("spare_part_name", ""),
+            "quantity": extracted.get("quantity", ""),
+            "urgency": extracted.get("urgency", ""),
+            "confidence": extracted.get("confidence", 0),
+        },
+        timeout=30
+    )
+    print("SHEET STATUS:", response.status_code)
+    print("SHEET RESPONSE:", response.text)
+    response.raise_for_status()
+
+
+def handle_sparegb_flow(phone: str, user_message: str):
+    clean_message = re.sub(r"#sparegb", "", user_message, flags=re.IGNORECASE).strip()
+
+    extracted = extract_spare_request_structured(clean_message)
+    print("SPARES EXTRACTED:", extracted)
+
+    if not extracted.get("is_spare_request"):
+        send_message_once(
+            phone,
+            "Please send the spare request in this format:\n#SPAREGB Need 2 chain tensioners for mini chainsaw urgently",
+            "sparegb_not_clear",
+            force=True
+        )
+        return {"status": "ok", "route": "spares_not_clear"}
+
+    append_spares_to_sheet(phone, clean_message, extracted)
+
+    reply = (
+        "Got it 👍\n\n"
+        f"Product: {extracted.get('product_name', '')}\n"
+        f"Part: {extracted.get('spare_part_name', '')}\n"
+        f"Qty: {extracted.get('quantity', '')}\n\n"
+        "Our team will contact you shortly."
+    )
+    send_message_once(phone, reply, "sparegb_logged", force=True)
+
+    return {
+        "status": "ok",
+        "route": "spares_logged",
+        "extracted": extracted
+    }
 
 @app.get("/")
 def home():
@@ -690,6 +798,27 @@ async def webhook(request: Request):
     text = normalize_text(user_message)
     current = now_ts()
     state["last_user_message_ts"] = current
+
+    normalized_phone = normalize_phone(phone)
+
+    if "#sparegb" in text:
+        print("Detected #SPAREGB command")
+
+        if not is_spares_allowed_sender(normalized_phone):
+            print("Ignored SPAREGB: sender not allowed")
+            return {"status": "ignored", "reason": "sparegb_sender_not_allowed"}
+
+        try:
+            return handle_sparegb_flow(normalized_phone, user_message)
+        except Exception as e:
+            print("SPAREGB FLOW ERROR:", repr(e))
+            send_message_once(
+                normalized_phone,
+                "Sorry, there was a problem logging your spare request. Please try again.",
+                "sparegb_error",
+                force=True
+            )
+            return {"status": "error", "reason": "sparegb_flow_failed"}
 
     menu_selection = classify_menu_selection(user_message)
     if menu_selection:
