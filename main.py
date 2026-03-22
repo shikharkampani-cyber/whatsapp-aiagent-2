@@ -14,6 +14,13 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL_NAME = os.getenv("OPENAI_MODEL_NAME")
 INTERAKT_API_KEY = os.getenv("INTERAKT_API_KEY")
 
+
+GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzHLeBNBEZUPVV-u8uZwsKORKDgtjxFKTdzfNwgdSskzfbox4jGaTZMOMDQNOxwmqhO/exec"
+
+SPARES_ALLOWED_SENDERS = {
+    "919930600959": "Admin Trial"
+}
+
 FINAL_MODEL = OPENAI_MODEL_NAME if OPENAI_MODEL_NAME else "gpt-4.1-mini"
 
 print("OpenAI key loaded:", "Yes" if OPENAI_API_KEY else "No")
@@ -661,7 +668,10 @@ def normalize_phone(phone: str) -> str:
 
 
 def is_spares_allowed_sender(phone: str) -> bool:
-    return normalize_phone(phone) in SPARES_ALLOWED_SENDERS
+    normalized = normalize_phone(phone)
+    last10 = normalized[-10:]
+    allowed_last10 = {k[-10:] for k in SPARES_ALLOWED_SENDERS.keys()}
+    return last10 in allowed_last10
 
 
 def extract_spare_request_structured(message_text: str) -> dict:
@@ -716,7 +726,7 @@ def append_spares_to_sheet(sender_phone: str, raw_message: str, extracted: dict)
     response = requests.post(
         GOOGLE_SCRIPT_URL,
         json={
-            "sender": sender_phone,
+            "sender": normalize_phone(sender_phone)[-10:],
             "message": raw_message,
             "product_name": extracted.get("product_name", ""),
             "spare_part_name": extracted.get("spare_part_name", ""),
@@ -739,9 +749,9 @@ def handle_sparegb_flow(phone: str, user_message: str):
 
     if not extracted.get("is_spare_request"):
         send_message_once(
-            phone,
-            "Please send the spare request in this format:\n#SPAREGB Need 2 chain tensioners for mini chainsaw urgently",
-            "sparegb_not_clear",
+            normalize_phone(normalized_phone)[-10:],
+            "Sorry, there was a problem logging your spare request. Please try again.",
+            "sparegb_error",
             force=True
         )
         return {"status": "ok", "route": "spares_not_clear"}
@@ -755,7 +765,7 @@ def handle_sparegb_flow(phone: str, user_message: str):
         f"Qty: {extracted.get('quantity', '')}\n\n"
         "Our team will contact you shortly."
     )
-    send_message_once(phone, reply, "sparegb_logged", force=True)
+    send_message_once(normalize_phone(phone)[-10:], reply, "sparegb_logged", force=True)
 
     return {
         "status": "ok",
@@ -798,6 +808,9 @@ async def webhook(request: Request):
     text = normalize_text(user_message)
     current = now_ts()
     state["last_user_message_ts"] = current
+
+
+
 
     normalized_phone = normalize_phone(phone)
 
