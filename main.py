@@ -749,11 +749,11 @@ def handle_sparegb_flow(phone: str, user_message: str):
 
     if not extracted.get("is_spare_request"):
         send_message_once(
-            normalize_phone(normalized_phone)[-10:],
-            "Sorry, there was a problem logging your spare request. Please try again.",
-            "sparegb_error",
-            force=True
-        )
+        normalize_phone(phone)[-10:],
+        "Sorry, there was a problem logging your spare request. Please try again.",
+        "sparegb_error",
+        force=True
+    )
         return {"status": "ok", "route": "spares_not_clear"}
 
     append_spares_to_sheet(phone, clean_message, extracted)
@@ -808,30 +808,26 @@ async def webhook(request: Request):
     text = normalize_text(user_message)
     current = now_ts()
     state["last_user_message_ts"] = current
-
-
-
-
     normalized_phone = normalize_phone(phone)
 
-    if "#SPAREGB" in text:
-        print("=== ENTERED SPAREGB BLOCK ===")
+if text.startswith("#sparegb"):
+    print("=== ENTERED SPAREGB BLOCK ===")
 
-        if not is_spares_allowed_sender(normalized_phone):
-            print("Ignored SPAREGB: sender not allowed")
-            return {"status": "ignored", "reason": "sparegb_sender_not_allowed"}
+    if not is_spares_allowed_sender(normalized_phone):
+        print("Ignored SPAREGB: sender not allowed")
+        return {"status": "ignored", "reason": "sparegb_sender_not_allowed"}
 
-        try:
-            return handle_sparegb_flow(normalized_phone, user_message)
-        except Exception as e:
-            print("SPAREGB FLOW ERROR:", repr(e))
-            send_message_once(
-                normalized_phone,
-                "Sorry, there was a problem logging your spare request. Please try again.",
-                "sparegb_error",
-                force=True
-            )
-            return {"status": "error", "reason": "sparegb_flow_failed"}
+    try:
+        return handle_sparegb_flow(normalized_phone, user_message)
+    except Exception as e:
+        print("SPAREGB FLOW ERROR:", repr(e))
+        send_message_once(
+            normalized_phone,
+            "Sorry, there was a problem logging your spare request. Please try again.",
+            "sparegb_error",
+            force=True
+        )
+        return {"status": "error", "reason": "sparegb_flow_failed"}
 
     menu_selection = classify_menu_selection(user_message)
     if menu_selection:
