@@ -30,7 +30,7 @@ print("Final model being used:", FINAL_MODEL)
 
 client = OpenAI(api_key=OPENAI_API_KEY)
 app = FastAPI()
-
+print("=== SPAREGB VERSION LIVE ===")
 conversation_memory = {}
 processed_message_ids = {}
 recent_reply_tracker = {}
@@ -814,8 +814,8 @@ async def webhook(request: Request):
 
     normalized_phone = normalize_phone(phone)
 
-    if "#sparegb" in text:
-        print("Detected #SPAREGB command")
+    if "#SPAREGB" in text:
+        print("=== ENTERED SPAREGB BLOCK ===")
 
         if not is_spares_allowed_sender(normalized_phone):
             print("Ignored SPAREGB: sender not allowed")
