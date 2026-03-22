@@ -223,6 +223,8 @@ def is_recent_outbound_echo(phone: str, message: str) -> bool:
 
 def send_interakt_message(phone: str, message: str):
     try:
+        phone = normalize_phone(phone)[-10:]
+
         response = requests.post(
             "https://api.interakt.ai/v1/public/message/",
             headers={
@@ -231,14 +233,14 @@ def send_interakt_message(phone: str, message: str):
             },
             json={
                 "countryCode": "+91",
-                "phoneNumber": phone[-10:],
+                "phoneNumber": phone,
                 "type": "Text",
                 "data": {"message": message}
             },
             timeout=30
         )
         response.raise_for_status()
-        remember_outbound_message(phone[-10:], message)
+        remember_outbound_message(phone, message)
         print("Interakt response:", response.status_code, response.text)
     except requests.RequestException as e:
         print("Interakt send error:", e)
@@ -747,13 +749,22 @@ def append_spares_to_sheet(sender_phone: str, raw_message: str, extracted: dict)
 def handle_sparegb_flow(phone: str, user_message: str):
     clean_message = re.sub(r"#sparegb", "", user_message, flags=re.IGNORECASE).strip()
 
+    if not clean_message:
+        send_message_once(
+            phone,
+            "Please send the spare request in this format:\n#SPAREGB Product name, spare part name, quantity",
+            "sparegb_format_help",
+            force=True
+        )
+        return {"status": "ok", "route": "spares_format_help"}
+
     extracted = extract_spare_request_structured(clean_message)
     print("SPARES EXTRACTED:", extracted)
 
     if not extracted.get("is_spare_request"):
         send_message_once(
-            normalize_phone(phone)[-10:],
-            "Sorry, there was a problem logging your spare request. Please try again.",
+            phone,
+            "Sorry, I could not understand the spare request. Please send:\n#SPAREGB Product name, spare part name, quantity",
             "sparegb_error",
             force=True
         )
@@ -768,7 +779,7 @@ def handle_sparegb_flow(phone: str, user_message: str):
         f"Qty: {extracted.get('quantity', '')}\n\n"
         "Our team will contact you shortly."
     )
-    send_message_once(normalize_phone(phone)[-10:], reply, "sparegb_logged", force=True)
+    send_message_once(phone, reply, "sparegb_logged", force=True)
 
     return {
         "status": "ok",
@@ -815,7 +826,10 @@ async def webhook(request: Request):
     current = now_ts()
     state["last_user_message_ts"] = current
 
-    # FIX 1: this must be lowercase because text is normalized to lowercase
+    print("RAW user_message repr:", repr(user_message))
+    print("NORMALIZED text repr:", repr(text))
+    print("SPARE CHECK RESULT:", text.startswith("#sparegb"))
+
     if text.startswith("#sparegb"):
         print("=== ENTERED SPAREGB BLOCK ===")
 
@@ -1540,4 +1554,4 @@ async def webhook(request: Request):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8080)
