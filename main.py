@@ -14,7 +14,6 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL_NAME = os.getenv("OPENAI_MODEL_NAME")
 INTERAKT_API_KEY = os.getenv("INTERAKT_API_KEY")
 
-
 GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzHLeBNBEZUPVV-u8uZwsKORKDgtjxFKTdzfNwgdSskzfbox4jGaTZMOMDQNOxwmqhO/exec"
 
 SPARES_ALLOWED_SENDERS = {
@@ -31,6 +30,7 @@ print("Final model being used:", FINAL_MODEL)
 client = OpenAI(api_key=OPENAI_API_KEY)
 app = FastAPI()
 print("=== SPAREGB VERSION LIVE ===")
+
 conversation_memory = {}
 processed_message_ids = {}
 recent_reply_tracker = {}
@@ -124,6 +124,38 @@ def now_ts() -> float:
     return time.time()
 
 
+def normalize_phone(phone: str) -> str:
+    if not phone:
+        return ""
+    return re.sub(r"\D", "", str(phone))
+
+
+def get_default_state():
+    return {
+        "active_flow": "",
+        "step": "",
+        "waiting_human": False,
+        "last_bot_reply_type": "",
+        "last_user_message_ts": 0,
+        "last_media_ts": 0,
+        "menu_shown": False,
+        "issue_data": {
+            "product_name": "",
+            "problem": "",
+            "photo_video_status": ""
+        },
+        "sales_data": {
+            "product_name": "",
+            "quantity": "",
+            "use_case": "",
+            "spare_part_name": ""
+        },
+        "order_data": {
+            "order_id": ""
+        }
+    }
+
+
 def load_state(phone: str):
     if phone not in conversation_memory:
         conversation_memory[phone] = get_default_state()
@@ -199,14 +231,14 @@ def send_interakt_message(phone: str, message: str):
             },
             json={
                 "countryCode": "+91",
-                "phoneNumber": phone,
+                "phoneNumber": phone[-10:],
                 "type": "Text",
                 "data": {"message": message}
             },
             timeout=30
         )
         response.raise_for_status()
-        remember_outbound_message(phone, message)
+        remember_outbound_message(phone[-10:], message)
         print("Interakt response:", response.status_code, response.text)
     except requests.RequestException as e:
         print("Interakt send error:", e)
@@ -214,6 +246,7 @@ def send_interakt_message(phone: str, message: str):
 
 def send_message_once(phone: str, message: str, reply_key: str, force: bool = False):
     current = now_ts()
+    phone = normalize_phone(phone)[-10:]
     tracker_key = f"{phone}:{reply_key}"
 
     if not force:
@@ -224,32 +257,6 @@ def send_message_once(phone: str, message: str, reply_key: str, force: bool = Fa
 
     send_interakt_message(phone, message)
     recent_reply_tracker[tracker_key] = current
-
-
-def get_default_state():
-    return {
-        "active_flow": "",
-        "step": "",
-        "waiting_human": False,
-        "last_bot_reply_type": "",
-        "last_user_message_ts": 0,
-        "last_media_ts": 0,
-        "menu_shown": False,
-        "issue_data": {
-            "product_name": "",
-            "problem": "",
-            "photo_video_status": ""
-        },
-        "sales_data": {
-            "product_name": "",
-            "quantity": "",
-            "use_case": "",
-            "spare_part_name": ""
-        },
-        "order_data": {
-            "order_id": ""
-        }
-    }
 
 
 def get_message_id(payload: dict) -> str:
@@ -661,10 +668,6 @@ def should_ignore_event(payload: dict, phone: str, user_message: str) -> bool:
         return True
 
     return False
-def normalize_phone(phone: str) -> str:
-    if not phone:
-        return ""
-    return re.sub(r"\D", "", str(phone))
 
 
 def is_spares_allowed_sender(phone: str) -> bool:
@@ -749,11 +752,11 @@ def handle_sparegb_flow(phone: str, user_message: str):
 
     if not extracted.get("is_spare_request"):
         send_message_once(
-        normalize_phone(phone)[-10:],
-        "Sorry, there was a problem logging your spare request. Please try again.",
-        "sparegb_error",
-        force=True
-    )
+            normalize_phone(phone)[-10:],
+            "Sorry, there was a problem logging your spare request. Please try again.",
+            "sparegb_error",
+            force=True
+        )
         return {"status": "ok", "route": "spares_not_clear"}
 
     append_spares_to_sheet(phone, clean_message, extracted)
@@ -772,6 +775,7 @@ def handle_sparegb_flow(phone: str, user_message: str):
         "route": "spares_logged",
         "extracted": extracted
     }
+
 
 @app.get("/")
 def home():
@@ -794,7 +798,9 @@ async def webhook(request: Request):
         print("Payload read error:", e)
         return {"status": "ignored"}
 
-    if should_ignore_event(data, phone, user_message):
+    normalized_phone = normalize_phone(phone)[-10:]
+
+    if should_ignore_event(data, normalized_phone, user_message):
         return {"status": "ignored"}
 
     message_id = get_message_id(data)
@@ -802,32 +808,32 @@ async def webhook(request: Request):
         print("Duplicate event ignored:", message_id)
         return {"status": "ignored"}
 
-    state = load_state(phone)
+    state = load_state(normalized_phone)
     state = smart_extract_all_entities(state, user_message)
 
     text = normalize_text(user_message)
     current = now_ts()
     state["last_user_message_ts"] = current
-    normalized_phone = normalize_phone(phone)
 
-if text.startswith("#sparegb"):
-    print("=== ENTERED SPAREGB BLOCK ===")
+    # FIX 1: this must be lowercase because text is normalized to lowercase
+    if text.startswith("#sparegb"):
+        print("=== ENTERED SPAREGB BLOCK ===")
 
-    if not is_spares_allowed_sender(normalized_phone):
-        print("Ignored SPAREGB: sender not allowed")
-        return {"status": "ignored", "reason": "sparegb_sender_not_allowed"}
+        if not is_spares_allowed_sender(normalized_phone):
+            print("Ignored SPAREGB: sender not allowed")
+            return {"status": "ignored", "reason": "sparegb_sender_not_allowed"}
 
-    try:
-        return handle_sparegb_flow(normalized_phone, user_message)
-    except Exception as e:
-        print("SPAREGB FLOW ERROR:", repr(e))
-        send_message_once(
-            normalized_phone,
-            "Sorry, there was a problem logging your spare request. Please try again.",
-            "sparegb_error",
-            force=True
-        )
-        return {"status": "error", "reason": "sparegb_flow_failed"}
+        try:
+            return handle_sparegb_flow(normalized_phone, user_message)
+        except Exception as e:
+            print("SPAREGB FLOW ERROR:", repr(e))
+            send_message_once(
+                normalized_phone,
+                "Sorry, there was a problem logging your spare request. Please try again.",
+                "sparegb_error",
+                force=True
+            )
+            return {"status": "error", "reason": "sparegb_flow_failed"}
 
     menu_selection = classify_menu_selection(user_message)
     if menu_selection:
@@ -843,8 +849,8 @@ if text.startswith("#sparegb"):
         state["active_flow"] = ""
         state["step"] = ""
         state["last_bot_reply_type"] = "escalation"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "escalation", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "escalation", force=True)
         return {"status": "ok"}
 
     if is_already_submitted_message(user_message):
@@ -853,15 +859,15 @@ if text.startswith("#sparegb"):
             state["waiting_human"] = True
             state["step"] = "done"
             state["last_bot_reply_type"] = "already_submitted_ack"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "already_submitted_ack", force=True)
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "already_submitted_ack", force=True)
             return {"status": "ok"}
 
     if state.get("waiting_human") and is_vague_followup(text):
         reply = "Your request has already been noted. Our team will get back to you soon."
         state["last_bot_reply_type"] = "waiting_human_followup"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "waiting_human_followup")
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "waiting_human_followup")
         return {"status": "ok"}
 
     if state.get("menu_shown"):
@@ -870,10 +876,10 @@ if text.startswith("#sparegb"):
             state["active_flow"] = "warranty_menu"
             state["step"] = "ask_warranty_type"
             state["last_bot_reply_type"] = "warranty_menu_selected"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
 
             reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim\n3. Warranty registration"
-            send_message_once(phone, reply, "warranty_menu_selected", force=True)
+            send_message_once(normalized_phone, reply, "warranty_menu_selected", force=True)
             return {"status": "ok"}
 
         if menu_selection == "sales":
@@ -881,10 +887,10 @@ if text.startswith("#sparegb"):
             state["active_flow"] = "sales"
             state["step"] = "collect_sales"
             state["last_bot_reply_type"] = "sales_menu_selected"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
 
             reply = "Please share:\n1. Which item you need\n2. Quantity required"
-            send_message_once(phone, reply, "sales_menu_selected", force=True)
+            send_message_once(normalized_phone, reply, "sales_menu_selected", force=True)
             return {"status": "ok"}
 
         if menu_selection == "troubleshooting":
@@ -893,10 +899,10 @@ if text.startswith("#sparegb"):
             state["step"] = "ask_problem"
             state["waiting_human"] = False
             state["last_bot_reply_type"] = "others_menu_selected"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
 
             reply = "Please share:\n1. Product name\n2. What problem you are facing"
-            send_message_once(phone, reply, "others_menu_selected", force=True)
+            send_message_once(normalized_phone, reply, "others_menu_selected", force=True)
             return {"status": "ok"}
 
     if state.get("active_flow") == "warranty_menu" and state.get("step") == "ask_warranty_type":
@@ -907,8 +913,8 @@ if text.startswith("#sparegb"):
             state["active_flow"] = ""
             state["step"] = ""
             state["last_bot_reply_type"] = "warranty_policy"
-            conversation_memory[phone] = state
-            send_message_once(phone, WARRANTY_POLICY_TEXT, "warranty_policy", force=True)
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, WARRANTY_POLICY_TEXT, "warranty_policy", force=True)
             return {"status": "ok"}
 
         if warranty_subselection == "warranty_claim":
@@ -917,9 +923,9 @@ if text.startswith("#sparegb"):
             state["step"] = "ask_invoice_video"
             state["waiting_human"] = False
             state["last_bot_reply_type"] = "warranty_claim_start"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
             reply = "Please share:\n1. Invoice\n2. Video of the issue"
-            send_message_once(phone, reply, "warranty_claim_start", force=True)
+            send_message_once(normalized_phone, reply, "warranty_claim_start", force=True)
             return {"status": "ok"}
 
         if warranty_subselection == "warranty_registration":
@@ -927,19 +933,19 @@ if text.startswith("#sparegb"):
             state["active_flow"] = ""
             state["step"] = ""
             state["last_bot_reply_type"] = "warranty_registration"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
             reply = (
                 "Please register your product using this link:\n"
                 f"{WARRANTY_REGISTRATION_LINK}\n\n"
                 "The 12-digit code is available in the parcel/package."
             )
-            send_message_once(phone, reply, "warranty_registration", force=True)
+            send_message_once(normalized_phone, reply, "warranty_registration", force=True)
             return {"status": "ok"}
 
         reply = "Please tell us if you need:\n1. Warranty policy\n2. Warranty claim\n3. Warranty registration"
         state["last_bot_reply_type"] = "warranty_menu_followup"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "warranty_menu_followup")
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "warranty_menu_followup")
         return {"status": "ok"}
 
     if is_media_message(data):
@@ -947,32 +953,32 @@ if text.startswith("#sparegb"):
 
         last_media_ts = state.get("last_media_ts", 0)
         state["last_media_ts"] = current
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
 
         if state.get("active_flow") == "warranty_claim" and state.get("step") == "ask_invoice_video":
             state["step"] = "send_claim_form"
             state["last_bot_reply_type"] = "warranty_claim_form"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
             reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
-            send_message_once(phone, reply, "warranty_claim_form", force=True)
+            send_message_once(normalized_phone, reply, "warranty_claim_form", force=True)
             return {"status": "ok"}
 
         if state.get("active_flow") == "missing_parts" and state.get("step") == "ask_invoice_media":
             state["waiting_human"] = True
             state["step"] = "done"
             state["last_bot_reply_type"] = "missing_parts_closed"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
             reply = "Thank you. Our support team will review and get back to you."
-            send_message_once(phone, reply, "missing_parts_closed", force=True)
+            send_message_once(normalized_phone, reply, "missing_parts_closed", force=True)
             return {"status": "ok"}
 
         if state.get("active_flow") == "product_difference" and state.get("step") == "ask_product_media":
             state["waiting_human"] = True
             state["step"] = "done"
             state["last_bot_reply_type"] = "product_difference_closed"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
             reply = "Thank you. Our support team will review and get back to you."
-            send_message_once(phone, reply, "product_difference_closed", force=True)
+            send_message_once(normalized_phone, reply, "product_difference_closed", force=True)
             return {"status": "ok"}
 
         if state.get("waiting_human"):
@@ -982,8 +988,8 @@ if text.startswith("#sparegb"):
 
             reply = "Thank you. We have received the photo/video. Our team will review and get back to you."
             state["last_bot_reply_type"] = "media_received_waiting_human"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "media_received_waiting_human")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "media_received_waiting_human")
             return {"status": "ok"}
 
         if state.get("active_flow") == "troubleshooting" and state.get("step") == "ask_photo":
@@ -991,10 +997,10 @@ if text.startswith("#sparegb"):
             state["step"] = "done"
             state["waiting_human"] = True
             state["last_bot_reply_type"] = "issue_closed"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
 
             reply = "Thank you. We have noted your issue. Our team will review and get back to you."
-            send_message_once(phone, reply, "issue_closed", force=True)
+            send_message_once(normalized_phone, reply, "issue_closed", force=True)
             return {"status": "ok"}
 
         if state.get("active_flow") == "troubleshooting" and state.get("step") == "done":
@@ -1011,10 +1017,10 @@ if text.startswith("#sparegb"):
             state["step"] = "ask_problem"
             state["waiting_human"] = False
             state["last_bot_reply_type"] = "ask_problem_after_media"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
 
             reply = "Please tell us what problem you are facing with the product."
-            send_message_once(phone, reply, "ask_problem_after_media", force=True)
+            send_message_once(normalized_phone, reply, "ask_problem_after_media", force=True)
             return {"status": "ok"}
 
         if current - last_media_ts < MEDIA_BURST_SECONDS:
@@ -1040,8 +1046,8 @@ if text.startswith("#sparegb"):
                 reply = "Our team will get back to you soon."
 
             state["last_bot_reply_type"] = "flow_followup"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "flow_followup")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "flow_followup")
             return {"status": "ok"}
 
         if state["active_flow"] == "sales":
@@ -1056,8 +1062,8 @@ if text.startswith("#sparegb"):
                 reply = "Thank you. Our team will get back to you with the details."
 
             state["last_bot_reply_type"] = "sales_followup"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "sales_followup")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "sales_followup")
             return {"status": "ok"}
 
         if state["active_flow"] == "order_status":
@@ -1068,15 +1074,15 @@ if text.startswith("#sparegb"):
                 reply = "Thank you. Our team will check your order status and get back to you."
 
             state["last_bot_reply_type"] = "order_followup"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "order_followup")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "order_followup")
             return {"status": "ok"}
 
         if state["active_flow"] == "spare_parts":
             reply = "Please share:\n1. Product name\n2. Which spare part you need"
             state["last_bot_reply_type"] = "spare_parts_followup"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "spare_parts_followup")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "spare_parts_followup")
             return {"status": "ok"}
 
     if state.get("active_flow") == "troubleshooting" and detected_intent == "warranty_policy":
@@ -1085,8 +1091,8 @@ if text.startswith("#sparegb"):
         else:
             reply = WARRANTY_POLICY_TEXT
         state["last_bot_reply_type"] = "warranty_policy_side_question"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "warranty_policy_side_question")
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "warranty_policy_side_question")
         return {"status": "ok"}
 
     if detected_intent == "contact_issue":
@@ -1096,8 +1102,8 @@ if text.startswith("#sparegb"):
         state["active_flow"] = ""
         state["step"] = ""
         state["last_bot_reply_type"] = "contact_issue"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "contact_issue", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "contact_issue", force=True)
         return {"status": "ok"}
 
     if detected_intent == "callback":
@@ -1110,8 +1116,8 @@ if text.startswith("#sparegb"):
         state["active_flow"] = ""
         state["step"] = ""
         state["last_bot_reply_type"] = "callback"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "callback", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "callback", force=True)
         return {"status": "ok"}
 
     if detected_intent == "parcel_update":
@@ -1120,10 +1126,10 @@ if text.startswith("#sparegb"):
         state["active_flow"] = "warranty_claim"
         state["step"] = "done"
         state["last_bot_reply_type"] = "parcel_update_ack"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
 
         reply = "Thank you. We have noted this update. Our team will review and get back to you soon."
-        send_message_once(phone, reply, "parcel_update_ack", force=True)
+        send_message_once(normalized_phone, reply, "parcel_update_ack", force=True)
         return {"status": "ok"}
 
     if detected_intent == "warranty_registration":
@@ -1131,13 +1137,13 @@ if text.startswith("#sparegb"):
         state["active_flow"] = ""
         state["step"] = ""
         state["last_bot_reply_type"] = "warranty_registration"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
         reply = (
             "Please register your product using the 12-digit code provided in your package using this link:\n"
             f"{WARRANTY_REGISTRATION_LINK}\n\n"
             "The 12-digit code is available in the parcel/package."
         )
-        send_message_once(phone, reply, "warranty_registration", force=True)
+        send_message_once(normalized_phone, reply, "warranty_registration", force=True)
         return {"status": "ok"}
 
     if detected_intent in {"greeting", "unclear"} and not state.get("active_flow") and not state.get("menu_shown"):
@@ -1153,15 +1159,15 @@ if text.startswith("#sparegb"):
 
         state["menu_shown"] = True
         state["last_bot_reply_type"] = "greeting_menu"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "greeting_menu")
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "greeting_menu")
         return {"status": "ok"}
 
     if detected_intent == "warranty_policy" and not state.get("active_flow"):
         state["menu_shown"] = False
         state["last_bot_reply_type"] = "warranty_policy"
-        conversation_memory[phone] = state
-        send_message_once(phone, WARRANTY_POLICY_TEXT, "warranty_policy", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, WARRANTY_POLICY_TEXT, "warranty_policy", force=True)
         return {"status": "ok"}
 
     if detected_intent == "warranty_claim":
@@ -1170,16 +1176,16 @@ if text.startswith("#sparegb"):
         state["step"] = "ask_invoice_video"
         state["waiting_human"] = False
         state["last_bot_reply_type"] = "warranty_claim_start"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
         reply = "Please share:\n1. Invoice\n2. Video of the issue"
-        send_message_once(phone, reply, "warranty_claim_start", force=True)
+        send_message_once(normalized_phone, reply, "warranty_claim_start", force=True)
         return {"status": "ok"}
 
     if detected_intent == "address":
         state["menu_shown"] = False
         state["last_bot_reply_type"] = "address"
-        conversation_memory[phone] = state
-        send_message_once(phone, ADDRESS_TEXT, "address", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, ADDRESS_TEXT, "address", force=True)
         return {"status": "ok"}
 
     if detected_intent == "invoice_help":
@@ -1188,13 +1194,13 @@ if text.startswith("#sparegb"):
         state["active_flow"] = "invoice_help"
         state["step"] = "done"
         state["last_bot_reply_type"] = "invoice_help"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
         reply = (
             "If you ordered from Amazon, please check Your Orders > Invoice.\n"
             "If you ordered from Flipkart, please open My Orders and download the invoice from the order details page.\n\n"
             "If needed, please share:\n1. Order ID\n2. Platform name"
         )
-        send_message_once(phone, reply, "invoice_help", force=True)
+        send_message_once(normalized_phone, reply, "invoice_help", force=True)
         return {"status": "ok"}
 
     if detected_intent == "missing_parts":
@@ -1203,9 +1209,9 @@ if text.startswith("#sparegb"):
         state["step"] = "ask_invoice_media"
         state["waiting_human"] = False
         state["last_bot_reply_type"] = "missing_parts"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
         reply = "Please share:\n1. Invoice\n2. Photo or short video of the product/package"
-        send_message_once(phone, reply, "missing_parts", force=True)
+        send_message_once(normalized_phone, reply, "missing_parts", force=True)
         return {"status": "ok"}
 
     if detected_intent == "product_difference":
@@ -1214,12 +1220,12 @@ if text.startswith("#sparegb"):
         state["step"] = "ask_product_media"
         state["waiting_human"] = False
         state["last_bot_reply_type"] = "product_difference"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
         reply = (
             "The product may look slightly different, but the technical features may still be the same.\n\n"
             "Please share:\n1. Product name\n2. Photo or short video"
         )
-        send_message_once(phone, reply, "product_difference", force=True)
+        send_message_once(normalized_phone, reply, "product_difference", force=True)
         return {"status": "ok"}
 
     if detected_intent == "usage_help":
@@ -1228,14 +1234,14 @@ if text.startswith("#sparegb"):
         state["active_flow"] = "usage_help"
         state["step"] = "done"
         state["last_bot_reply_type"] = "usage_help"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
 
         extracted_product = extract_product_name(user_message)
         if extracted_product:
             reply = "Thank you. Our team will help you with the guidance and get back to you shortly."
         else:
             reply = "Please share the full product name or model number. Our team will help you with the guidance."
-        send_message_once(phone, reply, "usage_help", force=True)
+        send_message_once(normalized_phone, reply, "usage_help", force=True)
         return {"status": "ok"}
 
     if detected_intent == "spare_parts":
@@ -1249,14 +1255,14 @@ if text.startswith("#sparegb"):
             state["sales_data"]["product_name"] = extracted_product
 
         state["last_bot_reply_type"] = "spare_parts_start"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
 
         if extracted_product:
             reply = "Thank you. Please share which spare part you need."
         else:
             reply = "Please share:\n1. Product name\n2. Which spare part you need"
 
-        send_message_once(phone, reply, "spare_parts_start", force=True)
+        send_message_once(normalized_phone, reply, "spare_parts_start", force=True)
         return {"status": "ok"}
 
     if detected_intent == "order_status" or state.get("active_flow") == "order_status":
@@ -1270,21 +1276,21 @@ if text.startswith("#sparegb"):
             order_data["order_id"] = extracted_order_id
 
         state["order_data"] = order_data
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
 
         if not order_data["order_id"]:
             reply = "Please share your order ID so our team can check and assist you."
             state["last_bot_reply_type"] = "ask_order_id"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "ask_order_id")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "ask_order_id")
             return {"status": "ok"}
 
         reply = "Thank you. Our team will check your order status and get back to you."
         state["waiting_human"] = True
         state["step"] = "done"
         state["last_bot_reply_type"] = "order_status_closed"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "order_status_closed", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "order_status_closed", force=True)
         return {"status": "ok"}
 
     if detected_intent == "troubleshooting" and state.get("active_flow") != "troubleshooting":
@@ -1303,14 +1309,14 @@ if text.startswith("#sparegb"):
         if extracted_product and extracted_problem:
             state["step"] = "ask_photo"
             state["last_bot_reply_type"] = "ask_photo"
-            conversation_memory[phone] = state
-            send_message_once(phone, "Please send a photo or short video of the issue if possible.", "ask_photo", force=True)
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, "Please send a photo or short video of the issue if possible.", "ask_photo", force=True)
             return {"status": "ok"}
 
         state["step"] = "ask_problem"
         state["last_bot_reply_type"] = "ask_product_problem"
-        conversation_memory[phone] = state
-        send_message_once(phone, "Please share:\n1. Product name\n2. What problem you are facing", "ask_product_problem", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, "Please share:\n1. Product name\n2. What problem you are facing", "ask_product_problem", force=True)
         return {"status": "ok"}
 
     if state.get("active_flow") == "warranty_claim":
@@ -1319,16 +1325,16 @@ if text.startswith("#sparegb"):
                 state["step"] = "done"
                 state["waiting_human"] = True
                 state["last_bot_reply_type"] = "warranty_claim_done"
-                conversation_memory[phone] = state
+                conversation_memory[normalized_phone] = state
 
                 reply = "Thank you. Our team will review your claim and get back to you shortly."
-                send_message_once(phone, reply, "warranty_claim_done", force=True)
+                send_message_once(normalized_phone, reply, "warranty_claim_done", force=True)
                 return {"status": "ok"}
 
             reply = "Please share:\n1. Invoice\n2. Video of the issue"
             state["last_bot_reply_type"] = "warranty_claim_reminder"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "warranty_claim_reminder")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "warranty_claim_reminder")
             return {"status": "ok"}
 
         if state.get("step") == "send_claim_form":
@@ -1336,23 +1342,23 @@ if text.startswith("#sparegb"):
                 state["waiting_human"] = True
                 state["step"] = "done"
                 state["last_bot_reply_type"] = "warranty_claim_done"
-                conversation_memory[phone] = state
+                conversation_memory[normalized_phone] = state
 
                 reply = "Thank you. Our team will review your claim and get back to you shortly."
-                send_message_once(phone, reply, "warranty_claim_done", force=True)
+                send_message_once(normalized_phone, reply, "warranty_claim_done", force=True)
                 return {"status": "ok"}
 
             reply = f"Please fill this warranty claim form:\n\n{WARRANTY_FORM_LINK}"
             state["last_bot_reply_type"] = "warranty_claim_form_repeat"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "warranty_claim_form_repeat")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "warranty_claim_form_repeat")
             return {"status": "ok"}
 
         if state.get("step") == "done":
             reply = "Your request has already been noted. Our team will get back to you soon."
             state["last_bot_reply_type"] = "warranty_claim_waiting"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "warranty_claim_waiting")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "warranty_claim_waiting")
             return {"status": "ok"}
 
     if state.get("active_flow") == "troubleshooting":
@@ -1374,20 +1380,20 @@ if text.startswith("#sparegb"):
 
             if not issue_data["product_name"]:
                 state["last_bot_reply_type"] = "ask_product_only"
-                conversation_memory[phone] = state
-                send_message_once(phone, "Please share the product name.", "ask_product_only")
+                conversation_memory[normalized_phone] = state
+                send_message_once(normalized_phone, "Please share the product name.", "ask_product_only")
                 return {"status": "ok"}
 
             if not issue_data["problem"]:
                 state["last_bot_reply_type"] = "ask_problem_only"
-                conversation_memory[phone] = state
-                send_message_once(phone, "Please tell us what problem you are facing with the product.", "ask_problem_only")
+                conversation_memory[normalized_phone] = state
+                send_message_once(normalized_phone, "Please tell us what problem you are facing with the product.", "ask_problem_only")
                 return {"status": "ok"}
 
             state["step"] = "ask_photo"
             state["last_bot_reply_type"] = "ask_photo"
-            conversation_memory[phone] = state
-            send_message_once(phone, "Please send a photo or short video of the issue if possible.", "ask_photo")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, "Please send a photo or short video of the issue if possible.", "ask_photo")
             return {"status": "ok"}
 
         if step == "ask_photo":
@@ -1404,17 +1410,17 @@ if text.startswith("#sparegb"):
                 state["step"] = "done"
                 state["waiting_human"] = True
                 state["last_bot_reply_type"] = "issue_closed"
-                conversation_memory[phone] = state
+                conversation_memory[normalized_phone] = state
 
                 reply = "Thank you. We have noted your issue. Our team will review and get back to you."
-                send_message_once(phone, reply, "issue_closed", force=True)
+                send_message_once(normalized_phone, reply, "issue_closed", force=True)
                 return {"status": "ok"}
 
             if is_vague_followup(text):
                 reply = "Please send a photo or short video of the issue if possible."
                 state["last_bot_reply_type"] = "photo_reminder"
-                conversation_memory[phone] = state
-                send_message_once(phone, reply, "photo_reminder")
+                conversation_memory[normalized_phone] = state
+                send_message_once(normalized_phone, reply, "photo_reminder")
                 return {"status": "ok"}
 
             issue_data["photo_video_status"] = "Not available right now"
@@ -1422,17 +1428,17 @@ if text.startswith("#sparegb"):
             state["step"] = "done"
             state["waiting_human"] = True
             state["last_bot_reply_type"] = "issue_closed"
-            conversation_memory[phone] = state
+            conversation_memory[normalized_phone] = state
 
             reply = "Thank you. We have noted your issue. Our team will review and get back to you."
-            send_message_once(phone, reply, "issue_closed", force=True)
+            send_message_once(normalized_phone, reply, "issue_closed", force=True)
             return {"status": "ok"}
 
         if step == "done":
             reply = "Your request has already been noted. Our team will get back to you soon."
             state["last_bot_reply_type"] = "issue_waiting_human"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "issue_waiting_human")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "issue_waiting_human")
             return {"status": "ok"}
 
     if state.get("active_flow") == "spare_parts":
@@ -1446,24 +1452,24 @@ if text.startswith("#sparegb"):
             sales_data["spare_part_name"] = user_message
 
         state["sales_data"] = sales_data
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
 
         if not sales_data["product_name"]:
             reply = "Please share the product name."
-            send_message_once(phone, reply, "spare_parts_ask_product")
+            send_message_once(normalized_phone, reply, "spare_parts_ask_product")
             return {"status": "ok"}
 
         if not sales_data["spare_part_name"]:
             reply = "Please share which spare part you need."
-            send_message_once(phone, reply, "spare_parts_need_name")
+            send_message_once(normalized_phone, reply, "spare_parts_need_name")
             return {"status": "ok"}
 
         state["waiting_human"] = True
         state["step"] = "done"
         state["last_bot_reply_type"] = "spare_parts_closed"
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
         reply = "Thank you. Our team will check availability and get back to you shortly."
-        send_message_once(phone, reply, "spare_parts_closed", force=True)
+        send_message_once(normalized_phone, reply, "spare_parts_closed", force=True)
         return {"status": "ok"}
 
     if detected_intent == "sales" or state.get("active_flow") == "sales":
@@ -1485,51 +1491,51 @@ if text.startswith("#sparegb"):
             sales_data["use_case"] = user_message
 
         state["sales_data"] = sales_data
-        conversation_memory[phone] = state
+        conversation_memory[normalized_phone] = state
 
         if is_bulk_order(user_message):
             reply = "Thank you. Our team will review this bulk inquiry and get back to you shortly."
             state["waiting_human"] = True
             state["step"] = "done"
             state["last_bot_reply_type"] = "bulk_sales_escalation"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "bulk_sales_escalation", force=True)
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "bulk_sales_escalation", force=True)
             return {"status": "ok"}
 
         if not sales_data["product_name"] and not sales_data["quantity"]:
             reply = "Please share:\n1. Which item you need\n2. Quantity required"
             state["last_bot_reply_type"] = "ask_sales_both"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "ask_sales_both")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "ask_sales_both")
             return {"status": "ok"}
 
         if not sales_data["product_name"]:
             reply = "Please share which item you need."
             state["last_bot_reply_type"] = "ask_sales_product"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "ask_sales_product")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "ask_sales_product")
             return {"status": "ok"}
 
         if not sales_data["quantity"]:
             reply = "Please share the quantity required."
             state["last_bot_reply_type"] = "ask_sales_quantity"
-            conversation_memory[phone] = state
-            send_message_once(phone, reply, "ask_sales_quantity")
+            conversation_memory[normalized_phone] = state
+            send_message_once(normalized_phone, reply, "ask_sales_quantity")
             return {"status": "ok"}
 
         reply = "Thank you. Our team will get back to you with the details."
         state["waiting_human"] = True
         state["step"] = "done"
         state["last_bot_reply_type"] = "sales_closed"
-        conversation_memory[phone] = state
-        send_message_once(phone, reply, "sales_closed", force=True)
+        conversation_memory[normalized_phone] = state
+        send_message_once(normalized_phone, reply, "sales_closed", force=True)
         return {"status": "ok"}
 
     reply = "Please tell us how we can help you. You can message us about warranty, sales inquiry, product issue, or order status."
     state["menu_shown"] = True
     state["last_bot_reply_type"] = "final_fallback"
-    conversation_memory[phone] = state
-    send_message_once(phone, reply, "final_fallback")
+    conversation_memory[normalized_phone] = state
+    send_message_once(normalized_phone, reply, "final_fallback")
     return {"status": "ok"}
 
 
